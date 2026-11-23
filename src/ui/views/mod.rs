@@ -1,4 +1,4 @@
-//! Root view, chrome and shared widget helpers.
+//! Root view, header chrome, layout shell and shared widget helpers.
 
 pub mod artists;
 pub mod equalizer;
@@ -9,10 +9,9 @@ pub mod settings;
 use super::state::{AppState, View};
 use super::theme;
 
-use gpui_kit::component::button::Button;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::VirtualListScrollHandle;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _, StyledExt as _};
+use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -242,123 +241,112 @@ impl RootView {
 
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let app = self.app.clone();
-        let state = self.app.read(cx);
+        let state = app.read(cx);
         let view = state.view;
+        let show_eq = state.show_equalizer;
         let playing = state.playback.playing;
         let visualizer = state.visualizer;
         let spectrum = state.spectrum;
-        let accent = cx.theme().primary;
-        let dim = cx.theme().muted_foreground;
+        let preset = theme::gradient_preset(state.gradient_index);
 
-        let (app_a, app_b) = (app.clone(), app.clone());
-        let (app_c, app_d) = (app.clone(), app.clone());
+        let text = theme::c(theme::C_TEXT);
+        let dim = theme::c(theme::C_TEXT_DIM);
+        let surface = theme::c(theme::C_SURFACE);
+        let hover = theme::c(theme::C_SURFACE_HI);
+        let bar_active_a = theme::c(preset.from);
+        let bar_active_b = theme::c(preset.to);
+
+        let (app_home, app_eq, app_settings) = (app.clone(), app.clone(), app.clone());
 
         h_flex()
-            .h(px(54.))
-            .px_4()
+            .h(px(64.))
+            .px_6()
             .gap_4()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().background)
+            .justify_between()
+            .items_center()
+            .bg(theme::c(theme::C_BG))
             .child(
                 div()
-                    .text_lg()
+                    .id("brand-logo")
+                    .text_size(px(24.))
                     .font_bold()
-                    .text_color(cx.theme().foreground)
+                    .text_color(text)
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        app_home.update(cx, |state, cx| {
+                            state.open_tracks();
+                            cx.notify();
+                        });
+                    })
                     .child("SYNAPSE"),
-            )
-            .child(
-                h_flex()
-                    .gap_1()
-                    .child(tab(
-                        "nav-library",
-                        "Library",
-                        view == View::Library || view == View::Artists,
-                        {
-                            let app = app_a;
-                            move |cx| {
-                                app.update(cx, |state, cx| {
-                                    state.set_view(View::Library);
-                                    cx.notify();
-                                })
-                            }
-                        },
-                    ))
-                    .child(tab("nav-settings", "Settings", view == View::Settings, {
-                        let app = app_b;
-                        move |cx| {
-                            app.update(cx, |state, cx| {
-                                state.set_view(View::Settings);
-                                cx.notify();
-                            })
-                        }
-                    })),
             )
             .child(
                 h_flex()
                     .flex_1()
                     .justify_center()
-                    .h(px(26.))
-                    .gap(px(2.))
-                    .children((0..super::state::SPECTRUM_BANDS).map(|i| {
-                        let level = if playing && visualizer {
-                            spectrum[i]
-                        } else {
-                            0.0
-                        };
-                        div()
-                            .w(px(2.5))
-                            .h(px(22.0 * level.max(0.04)))
-                            .rounded_full()
-                            .bg(if level > 0.0 {
-                                accent
+                    .items_center()
+                    .h(px(28.))
+                    .gap(px(2.5))
+                    .when(visualizer, |this| {
+                        this.children((0..super::state::SPECTRUM_BANDS).map(|i| {
+                            let level = if playing { spectrum[i] } else { 0.0 };
+                            let bar_color = if level > 0.01 {
+                                if i % 2 == 0 {
+                                    bar_active_a
+                                } else {
+                                    bar_active_b
+                                }
                             } else {
-                                dim.opacity(0.25)
-                            })
-                    })),
+                                dim.opacity(0.22)
+                            };
+                            div()
+                                .w(px(2.5))
+                                .h(px(24.0 * level.max(0.06)))
+                                .rounded_full()
+                                .bg(bar_color)
+                        }))
+                    }),
             )
             .child(
                 h_flex()
+                    .px_3()
+                    .py_1p5()
                     .gap_2()
-                    .child(
-                        Button::new("open-folder")
-                            .small()
-                            .label("Open folder")
-                            .on_click({
-                                let app = app_c;
-                                move |_, _, cx| {
-                                    app.update(cx, |state, cx| {
-                                        state.choose_folder();
-                                        cx.notify();
-                                    });
-                                }
-                            }),
-                    )
-                    .child(Button::new("scan").small().label("Scan").on_click({
-                        let app = app_d;
-                        move |_, _, cx| {
-                            app.update(cx, |state, cx| {
-                                state.scan_directory(std::path::PathBuf::from(
-                                    state.music_dir.clone(),
-                                ));
+                    .rounded_xl()
+                    .bg(surface)
+                    .items_center()
+                    .child(header_pill_btn(
+                        "hdr-eq",
+                        "Эквалайзер",
+                        show_eq,
+                        text,
+                        dim,
+                        hover,
+                        move |cx| {
+                            app_eq.update(cx, |state, cx| {
+                                state.toggle_equalizer();
                                 cx.notify();
                             });
-                        }
-                    }))
-                    .child(
-                        Button::new("eq-toggle")
-                            .small()
-                            .label("Equalizer")
-                            .on_click({
-                                let app = self.app.clone();
-                                move |_, _, cx| {
-                                    app.update(cx, |state, cx| {
-                                        state.toggle_equalizer();
-                                        cx.notify();
-                                    });
+                        },
+                    ))
+                    .child(header_pill_btn(
+                        "hdr-settings",
+                        "Настройки",
+                        view == View::Settings,
+                        text,
+                        dim,
+                        hover,
+                        move |cx| {
+                            app_settings.update(cx, |state, cx| {
+                                if state.view == View::Settings {
+                                    state.set_view(View::Library);
+                                } else {
+                                    state.set_view(View::Settings);
                                 }
-                            }),
-                    ),
+                                cx.notify();
+                            });
+                        },
+                    )),
             )
     }
 
@@ -369,17 +357,37 @@ impl RootView {
         };
 
         let content = match view {
-            View::Library => library::view(self, cx).into_any_element(),
+            View::Library | View::Wave => library::view(self, cx).into_any_element(),
             View::Artists => artists::view(self, cx).into_any_element(),
+            View::ArtistDetail => artists::detail_view(self, cx).into_any_element(),
             View::Settings => settings::view(self, cx).into_any_element(),
         };
 
         h_flex()
             .flex_1()
             .min_h_0()
+            .px_6()
+            .pb_5()
+            .gap_5()
             .items_stretch()
-            .child(library::sidebar(self, cx))
-            .child(v_flex().flex_1().min_w_0().h_full().child(content))
+            .child(
+                v_flex()
+                    .w(px(280.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .gap_4()
+                    .child(library::sidebar(self, cx))
+                    .child(player::view(self, cx)),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .rounded_2xl()
+                    .overflow_hidden()
+                    .child(content),
+            )
             .when(show_eq, |this| this.child(equalizer::view(self, cx)))
             .when(show_queue, |this| this.child(player::queue_panel(self, cx)))
     }
@@ -398,6 +406,7 @@ impl RootView {
             if event.keystroke.key == "escape" {
                 self.app.update(cx, |state, cx| {
                     state.set_search(String::new());
+                    state.show_search = false;
                     state.search_input.update(cx, |input, cx| {
                         input.set_value(String::new(), window, cx);
                     });
@@ -497,6 +506,9 @@ impl RootView {
                         state.show_equalizer = false;
                     } else if state.show_queue {
                         state.show_queue = false;
+                    } else if state.view == View::ArtistDetail {
+                        state.selected_artist = None;
+                        state.set_view(View::Artists);
                     }
                     cx.notify();
                 });
@@ -516,34 +528,32 @@ impl Render for RootView {
                 this.handle_key_down(event, window, cx);
             }))
             .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
+            .bg(theme::c(theme::C_BG))
+            .text_color(theme::c(theme::C_TEXT))
             .child(self.header(cx))
             .child(self.body(cx))
-            .child(player::view(self, cx))
     }
 }
 
-pub fn tab(
+fn header_pill_btn(
     id: &'static str,
     label: &'static str,
     active: bool,
+    text: Hsla,
+    dim: Hsla,
+    hover: Hsla,
     on_click: impl Fn(&mut App) + 'static,
 ) -> impl IntoElement {
-    let accent = theme::c(theme::C_ACCENT);
-    let surface = theme::c(theme::C_SURFACE_HI);
     div()
         .id(id)
-        .px_3()
+        .px_2p5()
         .py_1()
-        .rounded_md()
-        .text_sm()
+        .rounded_lg()
+        .text_xs()
         .cursor_pointer()
-        .when(active, |this| this.bg(surface).text_color(accent))
-        .when(!active, |this| {
-            this.text_color(theme::c(theme::C_TEXT_DIM))
-                .hover(|style| style.bg(surface))
-        })
+        .text_color(if active { text } else { dim })
+        .when(active, |this| this.bg(hover).font_medium())
+        .when(!active, |this| this.hover(move |s| s.bg(hover).text_color(text)))
         .on_click(move |_, _, cx| on_click(cx))
         .child(label)
 }

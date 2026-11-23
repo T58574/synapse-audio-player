@@ -1,34 +1,43 @@
 //! Ten-band equalizer and DSP panel.
 
 use super::RootView;
+use crate::ui::theme;
 use crate::ui::views::{DSP_LABELS, EQ_LABELS, EQ_RANGE};
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::slider::Slider;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _, StyledExt as _};
+use gpui_kit::component::{h_flex, v_flex, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
     let app = root.app.clone();
     let state = app.read(cx);
-    let dim = cx.theme().muted_foreground;
+    let dim = theme::c(theme::C_TEXT_DIM);
+    let border = theme::c(theme::C_BORDER);
 
     v_flex()
         .w(px(300.))
         .h_full()
         .flex_shrink_0()
-        .border_l_1()
-        .border_color(cx.theme().border)
-        .bg(cx.theme().sidebar)
-        .p_3()
+        .rounded_2xl()
+        .border_1()
+        .border_color(border)
+        .bg(theme::c(theme::C_SURFACE))
+        .p_4()
         .gap_3()
         .child(
             h_flex()
                 .justify_between()
                 .items_center()
-                .child(div().text_sm().font_semibold().child("Equalizer"))
-                .child(Button::new("eq-reset").small().label("Reset").on_click({
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(theme::c(theme::C_TEXT))
+                        .child("Эквалайзер"),
+                )
+                .child(Button::new("eq-reset").small().label("Сброс").on_click({
                     let root = cx.entity();
                     move |_, window, cx| {
                         root.update(cx, |root, cx| root.reset_sliders(window, cx));
@@ -61,9 +70,9 @@ pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
             div()
                 .text_xs()
                 .text_color(dim)
-                .child(format!("Gain range ±{:.0} dB", EQ_RANGE)),
+                .child(format!("Диапазон ±{:.0} дБ", EQ_RANGE)),
         )
-        .child(div().h(px(1.)).w_full().bg(cx.theme().border))
+        .child(div().h(px(1.)).w_full().bg(border))
         .child(
             v_flex()
                 .gap_2()
@@ -79,6 +88,6 @@ pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
             div()
                 .text_xs()
                 .text_color(dim)
-                .child(format!("Master volume {:.0}%", state.volume * 100.0)),
+                .child(format!("Громкость {:.0}%", state.volume * 100.0)),
         )
 }

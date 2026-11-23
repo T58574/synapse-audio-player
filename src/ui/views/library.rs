@@ -1,299 +1,231 @@
-//! Library: sidebar navigation, search toolbar and the virtualized track table.
+//! Sidebar navigation card and uniform track table (with clickable artist links).
 
 use super::RootView;
-use crate::ui::state::View;
+use crate::library::TrackRecord;
+use crate::ui::artists::split_artists;
+use crate::ui::state::{AppState, View};
 use crate::ui::theme;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::v_virtual_list;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _, StyledExt as _};
+use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::rc::Rc;
 
-pub fn sidebar(_root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
-    let app = _root.app.clone();
+pub fn sidebar(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
+    let app = root.app.clone();
     let state = app.read(cx);
-    let playlists = state.playlists.clone();
+    let view = state.view;
+    let show_search = state.show_search;
     let selected = state.selected_playlist.clone();
-    let total = state.tracks.len();
-    let artist_count = state.artists.len();
+    let playlists = state.playlists.clone();
 
-    let dim = cx.theme().muted_foreground;
-    let border = cx.theme().border;
-    let row = RowStyle {
-        hover: cx.theme().list_hover,
-        active_bg: cx.theme().list_active,
-        foreground: cx.theme().foreground,
-        dim,
-    };
+    let dim = theme::c(theme::C_TEXT_DIM);
+    let text = theme::c(theme::C_TEXT);
+    let surface = theme::c(theme::C_SURFACE);
+    let hover = theme::c(theme::C_SURFACE_HI);
 
     v_flex()
-        .w(px(210.))
-        .h_full()
-        .flex_shrink_0()
-        .border_r_1()
-        .border_color(border)
-        .bg(cx.theme().sidebar)
-        .py_3()
+        .w_full()
+        .rounded_2xl()
+        .bg(surface)
+        .p_4()
         .gap_1()
-        .child(section_label("LIBRARY", dim))
-        .child(sidebar_row(
-            "all-tracks",
-            format!("All tracks  ·  {}", total),
-            selected.is_none() && state.view == View::Library,
+        .child(nav_item(
+            "nav-tracks",
+            "Треки",
+            view == View::Library && selected.is_none() && !show_search,
+            text,
+            dim,
+            hover,
             {
                 let app = app.clone();
-                move |cx| {
+                move |_, cx| {
                     app.update(cx, |state, cx| {
-                        state.select_playlist(None);
-                        state.set_search(String::new());
-                        state.set_view(View::Library);
+                        state.show_search = false;
+                        state.open_tracks();
                         cx.notify();
-                    })
+                    });
                 }
             },
-            row,
         ))
-        .child(sidebar_row(
-            "artists",
-            format!("Artists  ·  {}", artist_count),
-            state.view == View::Artists,
+        .child(nav_item(
+            "nav-search",
+            "Поиск",
+            show_search,
+            text,
+            dim,
+            hover,
             {
                 let app = app.clone();
-                move |cx| {
+                move |window, cx| {
+                    let search_input = app.read(cx).search_input.clone();
                     app.update(cx, |state, cx| {
-                        state.select_playlist(None);
+                        state.toggle_search();
+                        if state.show_search && (state.view == View::Settings || state.view == View::ArtistDetail) {
+                            state.set_view(View::Library);
+                        }
+                        cx.notify();
+                    });
+                    if app.read(cx).show_search {
+                        search_input.update(cx, |input, cx| {
+                            input.focus(window, cx);
+                        });
+                    }
+                }
+            },
+        ))
+        .child(nav_item(
+            "nav-wave",
+            "Моя волна",
+            view == View::Wave,
+            text,
+            dim,
+            hover,
+            {
+                let app = app.clone();
+                move |_, cx| {
+                    app.update(cx, |state, cx| {
+                        state.show_search = false;
+                        state.open_wave();
+                        cx.notify();
+                    });
+                }
+            },
+        ))
+        .child(nav_item(
+            "nav-artists",
+            "Артисты",
+            view == View::Artists || view == View::ArtistDetail,
+            text,
+            dim,
+            hover,
+            {
+                let app = app.clone();
+                move |_, cx| {
+                    app.update(cx, |state, cx| {
+                        state.show_search = false;
+                        state.selected_playlist = None;
                         state.set_view(View::Artists);
                         cx.notify();
-                    })
+                    });
                 }
             },
-            row,
         ))
-        .child(div().h(px(12.)))
-        .child(
-            h_flex()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .pr_3()
-                .child(section_label("PLAYLISTS", dim))
-                .child(
-                    div()
-                        .id("new-playlist-btn")
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_sm()
-                        .text_xs()
-                        .cursor_pointer()
-                        .text_color(dim)
-                        .hover(|s| s.text_color(theme::c(theme::C_ACCENT)))
-                        .on_click({
-                            let app = app.clone();
-                            move |_, _, cx| {
-                                app.update(cx, |state, cx| {
-                                    let new_num = state.playlists.len() + 1;
-                                    let name = format!("Playlist {new_num}");
-                                    state.create_playlist(&name);
-                                    cx.notify();
-                                });
-                            }
-                        })
-                        .child("+ New"),
-                ),
-        )
-        .children(playlists.into_iter().map(|playlist| {
-            let active = selected.as_deref() == Some(playlist.name.as_str());
-            let app = app.clone();
-            let app_delete = app.clone();
-            let pl_id = playlist.id;
-            let name_display = playlist.name.clone();
-            let name_select = playlist.name.clone();
-            let name_delete = playlist.name.clone();
-            sidebar_playlist_row(
-                format!("playlist-{pl_id}"),
-                format!("del-pl-{pl_id}"),
-                name_display,
-                playlist.track_paths.len(),
-                active,
-                move |cx| {
-                    let name = name_select.clone();
-                    app.update(cx, |state, cx| {
-                        state.select_playlist(Some(name));
-                        cx.notify();
-                    });
-                },
-                move |cx| {
-                    let name = name_delete.clone();
-                    app_delete.update(cx, |state, cx| {
-                        state.delete_playlist(&name);
-                        cx.notify();
-                    });
-                },
-                row,
-            )
-            .into_any_element()
-        }))
+        .when(!playlists.is_empty(), |this| {
+            this.child(div().h(px(1.)).my_2().bg(theme::c(theme::C_BORDER)))
+                .children(playlists.into_iter().map(|playlist| {
+                    let active = selected.as_deref() == Some(playlist.name.as_str());
+                    let name = playlist.name.clone();
+                    let pl_id = playlist.id;
+                    let app = app.clone();
+                    nav_item(
+                        format!("pl-{pl_id}"),
+                        playlist.name,
+                        active,
+                        text,
+                        dim,
+                        hover,
+                        move |_, cx| {
+                            let name = name.clone();
+                            app.update(cx, |state, cx| {
+                                state.select_playlist(Some(name));
+                                state.set_view(View::Library);
+                                cx.notify();
+                            });
+                        },
+                    )
+                    .into_any_element()
+                }))
+        })
 }
 
-fn sidebar_playlist_row(
+fn nav_item(
     id: impl Into<ElementId>,
-    del_id: impl Into<ElementId>,
-    name: String,
-    count: usize,
+    label: impl Into<SharedString>,
     active: bool,
-    on_click: impl Fn(&mut App) + 'static,
-    on_delete: impl Fn(&mut App) + 'static,
-    style: RowStyle,
-) -> impl IntoElement {
-    let (foreground, dim, hover, active_bg) =
-        (style.foreground, style.dim, style.hover, style.active_bg);
-    h_flex()
-        .id(id)
-        .mx_2()
-        .px_2()
-        .py_1p5()
-        .rounded_md()
-        .text_sm()
-        .cursor_pointer()
-        .justify_between()
-        .items_center()
-        .text_color(if active { foreground } else { dim })
-        .when(active, |this| this.bg(active_bg))
-        .when(!active, |this| this.hover(move |style| style.bg(hover)))
-        .on_click(move |_, _, cx| on_click(cx))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .child(format!("{name}  ·  {count}")),
-        )
-        .child(
-            div()
-                .id(del_id)
-                .px_1p5()
-                .py_0p5()
-                .rounded_sm()
-                .text_xs()
-                .text_color(dim)
-                .hover(|s| s.text_color(theme::c(0xEF4444)))
-                .on_click(move |_, _, cx| on_delete(cx))
-                .child("×"),
-        )
-}
-
-fn section_label(text: &'static str, color: Hsla) -> impl IntoElement {
-    div()
-        .px_3()
-        .py_1()
-        .text_xs()
-        .font_semibold()
-        .text_color(color)
-        .child(text)
-}
-
-#[derive(Clone, Copy)]
-struct RowStyle {
-    hover: Hsla,
-    active_bg: Hsla,
-    foreground: Hsla,
+    text: Hsla,
     dim: Hsla,
-}
-
-fn sidebar_row(
-    id: impl Into<ElementId>,
-    text: String,
-    active: bool,
-    on_click: impl Fn(&mut App) + 'static,
-    style: RowStyle,
+    hover: Hsla,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let (foreground, dim, hover, active_bg) =
-        (style.foreground, style.dim, style.hover, style.active_bg);
     div()
         .id(id)
-        .mx_2()
-        .px_2()
-        .py_1p5()
-        .rounded_md()
-        .text_sm()
+        .w_full()
+        .px_3()
+        .py_2()
+        .rounded_lg()
+        .text_size(px(16.))
         .cursor_pointer()
-        .text_color(if active { foreground } else { dim })
-        .when(active, |this| this.bg(active_bg))
-        .when(!active, |this| this.hover(move |style| style.bg(hover)))
-        .on_click(move |_, _, cx| on_click(cx))
-        .child(text)
+        .text_color(if active { text } else { dim })
+        .when(active, |this| this.font_semibold().bg(hover))
+        .when(!active, |this| this.hover(move |s| s.bg(hover).text_color(text)))
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .child(label.into())
 }
 
 pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
     let app = root.app.clone();
     let state = app.read(cx);
 
+    let show_search = state.show_search || !state.search.is_empty();
     let summary = state.summary().to_string();
     let selected = state.selected_playlist.clone();
-    let dim = cx.theme().muted_foreground;
-    let border = cx.theme().border;
-    let head_bg = cx.theme().table_head;
-    let hover = cx.theme().table_hover;
+    let is_wave = state.view == View::Wave;
+    let dim = theme::c(theme::C_TEXT_DIM);
+    let border = theme::c(theme::C_BORDER);
+    let bg = theme::c(theme::C_BG);
+    let hover = theme::c(theme::C_SURFACE_HI);
     let playing_path = state.playing_path.clone();
-    // `v_virtual_list` needs one size per row; every row is a fixed 34 px.
-    let item_sizes = Rc::new(vec![size(px(0.), px(34.)); state.filtered.len()]);
+    let item_sizes = Rc::new(vec![size(px(0.), px(38.)); state.filtered.len()]);
 
-    let title = selected.clone().unwrap_or_else(|| "All tracks".to_string());
+    let heading = if is_wave {
+        "Моя волна".to_string()
+    } else {
+        selected.clone().unwrap_or_else(|| "Треки".to_string())
+    };
 
     v_flex()
         .size_full()
-        .child(
-            v_flex()
-                .px_5()
-                .py_4()
-                .gap_1()
-                .border_b_1()
-                .border_color(border)
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_size(px(20.))
-                                .font_bold()
-                                .text_color(cx.theme().foreground)
-                                .child(title),
-                        )
-                        .child(Input::new(&state.search_input).w(px(320.))),
-                )
-                .child(div().text_xs().text_color(dim).child(summary))
-                .when(!state.status.is_empty(), |this| {
-                    this.child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().primary)
-                            .child(state.status.clone()),
+        .bg(bg)
+        .when(show_search || is_wave || selected.is_some() || !state.status.is_empty(), |this| {
+            this.child(
+                v_flex()
+                    .px_5()
+                    .pb_3()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_4()
+                            .child(
+                                h_flex()
+                                    .gap_3()
+                                    .items_baseline()
+                                    .child(
+                                        div()
+                                            .text_size(px(18.))
+                                            .font_bold()
+                                            .text_color(theme::c(theme::C_TEXT))
+                                            .child(heading),
+                                    )
+                                    .child(div().text_xs().text_color(dim).child(summary)),
+                            )
+                            .when(show_search, |this| {
+                                this.child(Input::new(&state.search_input).w(px(300.)))
+                            }),
                     )
-                }),
-        )
-        .child(
-            h_flex()
-                .h(px(30.))
-                .px_5()
-                .gap_3()
-                .bg(head_bg)
-                .text_xs()
-                .text_color(dim)
-                .border_b_1()
-                .border_color(border)
-                .child(div().w(px(28.)).child("#"))
-                .child(div().flex_1().min_w_0().child("TITLE"))
-                .child(div().w(px(180.)).child("ARTIST"))
-                .child(div().w(px(56.)).child("BPM"))
-                .child(div().w(px(52.)).child("KEY"))
-                .child(div().w(px(56.)).child("TIME"))
-                .child(div().w(px(64.))),
-        )
+                    .when(!state.status.is_empty(), |this| {
+                        this.child(div().text_xs().text_color(dim).child(state.status.clone()))
+                    }),
+            )
+        })
+        .child(table_header(dim, border))
         .child(
             v_flex()
                 .flex_grow_1()
@@ -310,7 +242,7 @@ pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
                             .justify_center()
                             .text_sm()
                             .text_color(dim)
-                            .child("No tracks · pick a folder or press Scan"),
+                            .child("Нет треков · выберите папку в Настройках"),
                     )
                 })
                 .when(!state.filtered.is_empty(), |this| {
@@ -321,159 +253,22 @@ pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
                             item_sizes,
                             move |root, range: std::ops::Range<usize>, _window, cx| {
                                 let state = root.app.read(cx);
-                                let selected_pl = state.selected_playlist.clone();
-                                let first_pl = state.playlists.first().map(|p| p.name.clone());
                                 range
                                     .map(|index| {
                                         let Some(&track_index) = state.filtered.get(index) else {
                                             return div().into_any_element();
                                         };
                                         let track = &state.tracks[track_index];
-                                        let is_current = playing_path.as_deref()
-                                            == Some(track.file_path.as_str());
-                                        let is_playing_this = is_current && state.playback.playing;
-                                        let app = root.app.clone();
-                                        let queue_app = app.clone();
-                                        let pl_app = app.clone();
-                                        let path = track.file_path.clone();
-                                        let pl_track_path = track.file_path.clone();
-                                        let row_bg = if index % 2 == 0 {
-                                            cx.theme().background
-                                        } else {
-                                            cx.theme().muted
-                                        };
-                                        let accent = cx.theme().primary;
-                                        let text = cx.theme().foreground;
-                                        let muted = cx.theme().muted_foreground;
-                                        let cur_selected = selected_pl.clone();
-                                        let cur_first = first_pl.clone();
-
-                                        h_flex()
-                                            .id(format!("track-{index}"))
-                                            .w_full()
-                                            .h(px(34.))
-                                            .px_5()
-                                            .gap_3()
-                                            .text_sm()
-                                            .bg(row_bg)
-                                            .cursor_pointer()
-                                            .hover(move |style| style.bg(hover))
-                                            .on_click(move |_, _, cx| {
-                                                app.update(cx, |state, cx| {
-                                                    state.play_path(&path);
-                                                    cx.notify();
-                                                });
-                                            })
-                                            .child(
-                                                div()
-                                                    .w(px(28.))
-                                                    .text_color(if is_current {
-                                                        accent
-                                                    } else {
-                                                        muted
-                                                    })
-                                                    .child(if is_current {
-                                                        if is_playing_this {
-                                                            "▶".to_string()
-                                                        } else {
-                                                            "⏸".to_string()
-                                                        }
-                                                    } else {
-                                                        format!("{}", index + 1)
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_color(if is_current {
-                                                        accent
-                                                    } else {
-                                                        text
-                                                    })
-                                                    .child(track.title.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(px(180.))
-                                                    .truncate()
-                                                    .text_color(muted)
-                                                    .child(track.artist.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(px(56.))
-                                                    .text_color(muted)
-                                                    .child(format!("{}", track.bpm.round() as i64)),
-                                            )
-                                            .child(div().w(px(52.)).text_color(muted).child(
-                                                if track.key_signature.is_empty() {
-                                                    "—".to_string()
-                                                } else {
-                                                    track.key_signature.clone()
-                                                },
-                                            ))
-                                            .child(div().w(px(56.)).text_color(muted).child(
-                                                crate::ui::format::format_duration(
-                                                    track.duration_sec,
-                                                ),
-                                            ))
-                                            .child(
-                                                h_flex()
-                                                    .w(px(64.))
-                                                    .gap_1()
-                                                    .items_center()
-                                                    .child(
-                                                        Button::new(format!("queue-{index}"))
-                                                            .small()
-                                                            .ghost()
-                                                            .label("+Q")
-                                                            .on_click({
-                                                                let app = queue_app;
-                                                                let path = pl_track_path.clone();
-                                                                move |_, _, cx| {
-                                                                    app.update(cx, |state, cx| {
-                                                                        state.queue_add_by_path(&path);
-                                                                        cx.notify();
-                                                                    });
-                                                                }
-                                                            }),
-                                                    )
-                                                    .when_some(cur_selected, |this, pl_name| {
-                                                        let app = pl_app.clone();
-                                                        let path = pl_track_path.clone();
-                                                        this.child(
-                                                            Button::new(format!("rm-pl-{index}"))
-                                                                .small()
-                                                                .ghost()
-                                                                .label("−")
-                                                                .on_click(move |_, _, cx| {
-                                                                    app.update(cx, |state, cx| {
-                                                                        state.remove_track_from_playlist(&pl_name, &path);
-                                                                        cx.notify();
-                                                                    });
-                                                                }),
-                                                        )
-                                                    })
-                                                    .when_some(if selected_pl.is_none() { cur_first } else { None }, |this, first_name| {
-                                                        let app = pl_app.clone();
-                                                        let path = pl_track_path.clone();
-                                                        this.child(
-                                                            Button::new(format!("add-pl-{index}"))
-                                                                .small()
-                                                                .ghost()
-                                                                .label("+P")
-                                                                .on_click(move |_, _, cx| {
-                                                                    app.update(cx, |state, cx| {
-                                                                        state.add_track_to_playlist(&first_name, &path);
-                                                                        cx.notify();
-                                                                    });
-                                                                }),
-                                                        )
-                                                    }),
-                                            )
-                                            .into_any_element()
+                                        render_track_row(
+                                            index,
+                                            track,
+                                            playing_path.as_deref(),
+                                            state.playback.playing,
+                                            root.app.clone(),
+                                            bg,
+                                            hover,
+                                            border,
+                                        )
                                     })
                                     .collect::<Vec<_>>()
                             },
@@ -483,4 +278,154 @@ pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
                     .child(Scrollbar::vertical(&root.track_scroll_handle).viewport_from_layout())
                 }),
         )
+}
+
+pub fn table_header(dim: Hsla, border: Hsla) -> impl IntoElement {
+    h_flex()
+        .h(px(32.))
+        .px_5()
+        .gap_3()
+        .text_xs()
+        .text_color(dim)
+        .border_b_1()
+        .border_color(border)
+        .child(div().w(px(32.)).child("#"))
+        .child(div().flex_1().min_w_0().child("Название"))
+        .child(div().w(px(220.)).child("Артист"))
+        .child(div().w(px(52.)).text_right().child("BPM"))
+        .child(div().w(px(48.)).text_right().child("Тон"))
+        .child(div().w(px(56.)).text_right().child("Время"))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_track_row(
+    index: usize,
+    track: &TrackRecord,
+    playing_path: Option<&str>,
+    is_playing: bool,
+    app: Entity<AppState>,
+    bg: Hsla,
+    hover: Hsla,
+    border: Hsla,
+) -> AnyElement {
+    let is_current = playing_path == Some(track.file_path.as_str());
+    let is_playing_this = is_current && is_playing;
+    let path = track.file_path.clone();
+    let text = theme::c(theme::C_TEXT);
+    let muted = theme::c(theme::C_TEXT_DIM);
+    let artists = split_artists(&track.artist);
+
+    h_flex()
+        .id(format!("track-{index}"))
+        .w_full()
+        .h(px(38.))
+        .px_5()
+        .gap_3()
+        .items_center()
+        .text_sm()
+        .bg(if is_current { hover } else { bg })
+        .border_b_1()
+        .border_color(border.opacity(0.45))
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .on_click({
+            let app = app.clone();
+            move |_, _, cx| {
+                app.update(cx, |state, cx| {
+                    state.play_path(&path);
+                    cx.notify();
+                });
+            }
+        })
+        .child(
+            div()
+                .w(px(32.))
+                .font_family(theme::FONT_MONO)
+                .text_xs()
+                .text_color(if is_current { text } else { muted })
+                .child(if is_current {
+                    if is_playing_this {
+                        "▶".to_string()
+                    } else {
+                        "⏸".to_string()
+                    }
+                } else {
+                    format!("{}", index + 1)
+                }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .when(is_current, |this| this.font_semibold())
+                .text_color(text)
+                .child(track.title.clone()),
+        )
+        .child(
+            h_flex()
+                .w(px(220.))
+                .min_w_0()
+                .overflow_hidden()
+                .text_xs()
+                .text_color(muted)
+                .children(artists.into_iter().enumerate().map(|(a_idx, artist_name)| {
+                    let app = app.clone();
+                    let target = artist_name.clone();
+                    let label = if a_idx == 0 {
+                        artist_name
+                    } else {
+                        format!(", {artist_name}")
+                    };
+                    div()
+                        .id(format!("row-{index}-artist-{a_idx}"))
+                        .cursor_pointer()
+                        .hover(move |s| s.text_color(text).underline())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            let name = target.clone();
+                            app.update(cx, |state, cx| {
+                                state.open_artist(name);
+                                cx.notify();
+                            });
+                        })
+                        .child(label)
+                })),
+        )
+        .child(
+            div()
+                .w(px(52.))
+                .text_right()
+                .font_family(theme::FONT_MONO)
+                .text_xs()
+                .text_color(muted)
+                .child(if track.bpm > 0.0 {
+                    format!("{}", track.bpm.round() as i64)
+                } else {
+                    "—".to_string()
+                }),
+        )
+        .child(
+            div()
+                .w(px(48.))
+                .text_right()
+                .font_family(theme::FONT_MONO)
+                .text_xs()
+                .text_color(muted)
+                .child(if track.key_signature.is_empty() {
+                    "—".to_string()
+                } else {
+                    track.key_signature.clone()
+                }),
+        )
+        .child(
+            div()
+                .w(px(56.))
+                .text_right()
+                .font_family(theme::FONT_MONO)
+                .text_xs()
+                .text_color(muted)
+                .child(crate::ui::format::format_duration(track.duration_sec)),
+        )
+        .into_any_element()
 }

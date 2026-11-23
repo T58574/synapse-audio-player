@@ -39,6 +39,9 @@ pub struct AppState {
     pub search_input: Entity<InputState>,
 
     pub view: View,
+    pub selected_artist: Option<String>,
+    pub show_search: bool,
+    pub gradient_index: usize,
     pub show_equalizer: bool,
     pub show_queue: bool,
     pub playback: Playback,
@@ -86,7 +89,7 @@ impl AppState {
         let player = PlayerState::new(audio.clone());
 
         let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search title, artist or key"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Поиск по названию, артисту или тональности"));
         cx.subscribe(
             &search_input,
             |this: &mut Self, _, event: &InputEvent, cx| {
@@ -143,6 +146,9 @@ impl AppState {
             search: String::new(),
             search_input,
             view: View::Library,
+            selected_artist: None,
+            show_search: false,
+            gradient_index: super::theme::random_gradient_index(None),
             show_equalizer: false,
             show_queue: false,
             playback: Playback::default(),
@@ -459,7 +465,7 @@ impl AppState {
             .collect::<std::collections::HashSet<_>>()
             .len();
         format!(
-            "{} tracks · {} · {} artists",
+            "{} треков · {} · {} артистов",
             self.filtered.len(),
             format::format_total_duration(self.total_duration()),
             artists
@@ -599,6 +605,7 @@ impl AppState {
             cover: None,
         };
         self.playing_path = Some(track.file_path.clone());
+        self.gradient_index = super::theme::random_gradient_index(Some(self.gradient_index));
         self.load_cover(track.file_path);
     }
 
@@ -735,6 +742,7 @@ impl AppState {
                 cover: None,
             };
             self.playing_path = Some(track.file_path.clone());
+            self.gradient_index = super::theme::random_gradient_index(Some(self.gradient_index));
             self.load_cover(track.file_path);
         }
     }
@@ -791,6 +799,70 @@ impl AppState {
 
     pub fn set_view(&mut self, view: View) {
         self.view = view;
+    }
+
+    pub fn open_tracks(&mut self) {
+        self.selected_playlist = None;
+        self.selected_artist = None;
+        self.shuffle = false;
+        self.view = View::Library;
+        self.refresh_filter();
+    }
+
+    pub fn open_wave(&mut self) {
+        self.selected_playlist = None;
+        self.selected_artist = None;
+        self.shuffle = true;
+        self.view = View::Wave;
+        self.refresh_filter();
+        if self.playing_path.is_none() && !self.filtered.is_empty() {
+            if let Some(slot) = self.shuffle_deck.first() {
+                self.play_index(slot);
+            }
+        }
+    }
+
+    pub fn open_artist(&mut self, name: String) {
+        self.selected_artist = Some(name);
+        self.view = View::ArtistDetail;
+    }
+
+    pub fn play_artist(&mut self, artist: &str, shuffle: bool) {
+        let matching: Vec<usize> = self
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                artists::split_artists(&t.artist)
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(artist))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if matching.is_empty() {
+            return;
+        }
+        self.shuffle = shuffle;
+        if shuffle {
+            self.shuffle_deck.rebuild(self.filtered.len(), None);
+            let pick = matching[super::theme::random_gradient_index(None) % matching.len()];
+            let track = self.tracks[pick].clone();
+            self.start_track(track);
+        } else {
+            let track = self.tracks[matching[0]].clone();
+            self.start_track(track);
+        }
+    }
+
+    pub fn toggle_search(&mut self) {
+        self.show_search = !self.show_search;
+        if !self.show_search && !self.search.is_empty() {
+            self.set_search(String::new());
+        }
+    }
+
+    pub fn randomize_gradient(&mut self) {
+        self.gradient_index = super::theme::random_gradient_index(Some(self.gradient_index));
     }
 
     // ----------------------------------------------------------------- queue

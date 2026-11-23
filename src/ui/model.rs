@@ -7,7 +7,9 @@ use std::sync::Arc;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Library,
+    Wave,
     Artists,
+    ArtistDetail,
     Settings,
 }
 
@@ -22,7 +24,7 @@ pub enum UiMsg {
     FolderPicked(Option<PathBuf>),
 }
 
-/// Mirror of what the bottom deck shows. Owned by `AppState`, read by the views.
+/// Mirror of what the player card shows. Owned by `AppState`, read by the views.
 #[derive(Default)]
 pub struct Playback {
     pub title: String,
