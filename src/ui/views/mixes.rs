@@ -9,6 +9,36 @@ use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+fn plural_tracks(count: usize) -> String {
+    let mod100 = count % 100;
+    let mod10 = count % 10;
+    let word = if (11..=14).contains(&mod100) {
+        "треков"
+    } else {
+        match mod10 {
+            1 => "трек",
+            2..=4 => "трека",
+            _ => "треков",
+        }
+    };
+    format!("{count} {word}")
+}
+
+fn plural_styles(count: usize) -> String {
+    let mod100 = count % 100;
+    let mod10 = count % 10;
+    let word = if (11..=14).contains(&mod100) {
+        "стилей"
+    } else {
+        match mod10 {
+            1 => "стиль",
+            2..=4 => "стиля",
+            _ => "стилей",
+        }
+    };
+    format!("{count} {word}")
+}
+
 pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
     let app = root.app.clone();
     let state = app.read(cx);
@@ -59,9 +89,9 @@ pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
                                         .text_xs()
                                         .text_color(dim)
                                         .child(format!(
-                                            "{} стилей · {} треков",
-                                            cards.len(),
-                                            total_tracks
+                                            "{} · {}",
+                                            plural_styles(cards.len()),
+                                            plural_tracks(total_tracks)
                                         )),
                                 ),
                         )
@@ -111,8 +141,8 @@ pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
                     this.child(
                         div()
                             .w_full()
-                            .flex()
-                            .flex_wrap()
+                            .grid()
+                            .grid_cols(2)
                             .gap_4()
                             .children(cards.into_iter().map(|card| {
                                 let is_active = active_style == Some(card.profile.id);
@@ -147,24 +177,20 @@ fn render_style_card(
     };
 
     let stats_text = format!(
-        "{} треков · ~{} BPM · {}",
-        card.track_count,
+        "{} · ~{} BPM · {}",
+        plural_tracks(card.track_count),
         card.avg_bpm as i64,
         format_total_duration(card.total_duration_sec),
     );
 
-    let action_label = if is_active && is_playing {
-        "↻ Обновить сет"
-    } else {
-        "▶ Запустить микс"
-    };
+    let play_icon = if is_active && is_playing { "↻" } else { "▶" };
 
     div()
         .id(SharedString::from(format!("style-card-{}", style_id.as_str())))
-        .min_w(px(270.))
-        .flex_1()
-        .h(px(196.))
+        .w_full()
+        .h(px(184.))
         .rounded_2xl()
+        .overflow_hidden()
         .p_5()
         .cursor_pointer()
         .flex()
@@ -238,15 +264,18 @@ fn render_style_card(
                         .child(profile.subtitle),
                 ),
         )
-        // Bottom: stats + launch pill
+        // Bottom: stats + compact circular play button
         .child(
             h_flex()
                 .w_full()
                 .justify_between()
                 .items_center()
-                .gap_2()
+                .gap_3()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
                         .text_xs()
                         .font_family(theme::FONT_MONO)
                         .text_color(fg_dim)
@@ -254,14 +283,18 @@ fn render_style_card(
                 )
                 .child(
                     div()
-                        .px_3()
-                        .py_1p5()
+                        .w(px(36.))
+                        .h(px(36.))
+                        .flex_shrink_0()
                         .rounded_full()
                         .bg(btn_bg)
-                        .text_xs()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
                         .font_bold()
                         .text_color(btn_fg)
-                        .child(action_label),
+                        .child(play_icon),
                 ),
         )
 }
