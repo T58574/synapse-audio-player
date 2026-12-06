@@ -22,6 +22,7 @@ pub struct PlayerState {
     pub audio: AudioManager,
     pub active_slot: usize,
     pub current_track: Option<TrackItem>,
+    pub deck_tracks: [Option<TrackItem>; 2],
     pub queue: VecDeque<TrackItem>,
     pub history: Vec<TrackItem>,
     pub is_playing: bool,
@@ -38,6 +39,7 @@ impl PlayerState {
             audio,
             active_slot: 0,
             current_track: None,
+            deck_tracks: [None, None],
             queue: VecDeque::new(),
             history: Vec::new(),
             is_playing: false,
@@ -83,6 +85,7 @@ impl PlayerState {
         }
 
         self.active_slot = target_slot;
+        self.deck_tracks[target_slot] = Some(track.clone());
         self.current_track = Some(track);
         self.is_playing = true;
         true

@@ -1,6 +1,13 @@
 use serde::{Deserialize, Serialize};
 
-pub use synapse_audio_engine::TrackMetadataC;
+pub use synapse_audio_engine::{DeckLiveStateC, TrackMetadataC};
+
+#[derive(Debug, Clone, Default)]
+pub struct DeckWaveformWindow {
+    pub low: Vec<f32>,
+    pub mid: Vec<f32>,
+    pub high: Vec<f32>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AudioDevice {

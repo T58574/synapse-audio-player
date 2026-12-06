@@ -1,7 +1,7 @@
 pub mod ffi;
 pub mod types;
 
-pub use types::{AudioDevice, DspParams, TrackAnalysis};
+pub use types::{AudioDevice, DeckLiveStateC, DeckWaveformWindow, DspParams, TrackAnalysis};
 
 use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -161,6 +161,43 @@ impl AudioManager {
                 if bass_swap { 1 } else { 0 },
             );
         }
+    }
+
+    pub fn set_automix_bars(&self, bars: i32) {
+        unsafe {
+            ffi::set_automix_bars(bars);
+        }
+    }
+
+    pub fn get_deck_live_state(&self, slot: usize) -> DeckLiveStateC {
+        unsafe { ffi::get_deck_live_state(slot as i32) }
+    }
+
+    pub fn get_deck_waveform_window(
+        &self,
+        slot: usize,
+        center_sec: f64,
+        window_sec: f64,
+        num_bins: usize,
+    ) -> DeckWaveformWindow {
+        if num_bins == 0 {
+            return DeckWaveformWindow::default();
+        }
+        let mut low = vec![0.0f32; num_bins];
+        let mut mid = vec![0.0f32; num_bins];
+        let mut high = vec![0.0f32; num_bins];
+        unsafe {
+            ffi::get_deck_waveform_window(
+                slot as i32,
+                center_sec,
+                window_sec,
+                low.as_mut_ptr(),
+                mid.as_mut_ptr(),
+                high.as_mut_ptr(),
+                num_bins as i32,
+            );
+        }
+        DeckWaveformWindow { low, mid, high }
     }
 
     pub fn set_track_mix_info(

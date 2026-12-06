@@ -1,7 +1,7 @@
 //! Single source of truth for the UI: library data, playback mirror,
 //! DSP/settings state and every command the views can issue.
 
-use crate::audio::{AudioDevice, AudioManager, DspParams};
+use crate::audio::{AudioDevice, AudioManager, DeckLiveStateC, DeckWaveformWindow, DspParams};
 use crate::library::{
     extract_metadata, AudioMetadata, LibraryManager, PlaylistRecord, TrackRecord,
 };
@@ -39,6 +39,9 @@ pub struct AppState {
     pub artists: Vec<ArtistCard>,
     pub style_cards: Vec<StyleCard>,
     pub active_mix_style: Option<StyleId>,
+    pub mix_bars: i32,
+    pub deck_live: [DeckLiveStateC; 2],
+    pub deck_waveforms: [DeckWaveformWindow; 2],
     pub selected_playlist: Option<String>,
     pub search: String,
     pub search_input: Entity<InputState>,
@@ -150,6 +153,9 @@ impl AppState {
             artists,
             style_cards,
             active_mix_style: None,
+            mix_bars: 8,
+            deck_live: [DeckLiveStateC::default(), DeckLiveStateC::default()],
+            deck_waveforms: [DeckWaveformWindow::default(), DeckWaveformWindow::default()],
             selected_playlist: None,
             search: String::new(),
             search_input,
@@ -185,6 +191,7 @@ impl AppState {
         state.player.set_volume(state.volume);
         state.player.set_crossfade(state.crossfade);
         state.player.set_automix(state.automix);
+        state.audio.set_automix_bars(state.mix_bars);
         state.apply_eq();
         state.apply_dsp();
         state.refresh_filter();
@@ -231,10 +238,36 @@ impl AppState {
                 changed |= self.update_spectrum(slot);
             }
 
+            // Update VirtualDJ dual-deck telemetry & RGB scrolling waveforms when viewing DJ Mixes
+            if self.view == View::Mixes {
+                for d in 0..2 {
+                    let live = self.audio.get_deck_live_state(d);
+                    self.deck_live[d] = live;
+                    if live.duration_sec > 0.0 {
+                        self.deck_waveforms[d] = self.audio.get_deck_waveform_window(
+                            d,
+                            live.position_sec,
+                            12.0,
+                            128,
+                        );
+                    }
+                }
+                changed = true;
+            }
+
             let engine_playing = self.audio.is_playing(slot);
             let duration = self.playback.duration;
+            let current_bpm = self.playback.bpm;
+            let bar_mix_dur = if self.automix
+                && self.active_mix_style.map(|s| profile_for(s).beat_sync).unwrap_or(false)
+                && current_bpm >= 50.0
+            {
+                ((self.mix_bars * 4) as f64 * (60.0 / current_bpm)).clamp(3.0, 40.0)
+            } else {
+                self.crossfade
+            };
             let threshold = if self.automix {
-                self.crossfade.min(duration * 0.4).max(0.5)
+                bar_mix_dur.min(duration * 0.4).max(0.5)
             } else {
                 0.25
             };
@@ -791,6 +824,20 @@ impl AppState {
         for track in planned {
             self.player.queue_track(Self::record_to_item(&track));
         }
+    }
+
+    pub fn set_mix_bars(&mut self, bars: i32) {
+        self.mix_bars = bars.clamp(4, 16);
+        self.audio.set_automix_bars(self.mix_bars);
+        self.status = format!("Длина сведения: {} тактов", self.mix_bars);
+    }
+
+    pub fn trigger_mix_now(&mut self) {
+        if !self.automix {
+            self.automix = true;
+            self.player.set_automix(true);
+        }
+        self.play_next();
     }
 
     /// Launch an automated DJ-mixed set for the chosen style card.
