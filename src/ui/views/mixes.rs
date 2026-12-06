@@ -334,8 +334,8 @@ fn render_dual_deck_console(
                             .w(relative(progress as f32))
                             .bg(linear_gradient(
                                 90.0,
-                                linear_color_stop(rgb(0x38BDF8).into(), 0.0),
-                                linear_color_stop(rgb(0xFD79A8).into(), 1.0),
+                                linear_color_stop(rgb(0x38BDF8), 0.0),
+                                linear_color_stop(rgb(0xFD79A8), 1.0),
                             )),
                     ),
             )
