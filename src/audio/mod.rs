@@ -146,6 +146,41 @@ impl AudioManager {
         }
     }
 
+    pub fn set_automix_profile(
+        &self,
+        mode: i32,
+        duration_sec: f64,
+        beat_sync: bool,
+        bass_swap: bool,
+    ) {
+        unsafe {
+            ffi::set_automix_profile(
+                mode,
+                duration_sec.max(1.0),
+                if beat_sync { 1 } else { 0 },
+                if bass_swap { 1 } else { 0 },
+            );
+        }
+    }
+
+    pub fn set_track_mix_info(
+        &self,
+        slot: usize,
+        bpm: f64,
+        beat_offset_sec: f64,
+        loudness_db: f64,
+    ) {
+        unsafe {
+            ffi::set_track_mix_info(slot as i32, bpm, beat_offset_sec, loudness_db);
+        }
+    }
+
+    pub fn start_smart_transition(&self, from_slot: usize, to_slot: usize, target_in_sec: f64) {
+        unsafe {
+            ffi::start_smart_transition(from_slot as i32, to_slot as i32, target_in_sec.max(0.0));
+        }
+    }
+
     pub fn get_spectrum(&self, slot: usize, out_buffer: &mut [f32]) -> usize {
         if out_buffer.is_empty() {
             return 0;
@@ -162,10 +197,10 @@ impl AudioManager {
 
     pub fn analyze_file(&self, file_path: &str) -> Option<TrackAnalysis> {
         let c_path = CString::new(file_path).ok()?;
-        let meta_c = unsafe { ffi::analyze_file(c_path.as_ptr()) };
+        let meta_c = unsafe { ffi::analyze_file_v2(c_path.as_ptr()) };
 
         if meta_c.duration_sec <= 0.0 {
-            unsafe { ffi::free_track_metadata(meta_c) };
+            unsafe { ffi::free_track_analysis_v2(meta_c) };
             return None;
         }
 
@@ -191,9 +226,17 @@ impl AudioManager {
             bpm: meta_c.bpm.round(),
             key_signature,
             waveform,
+            beat_offset_sec: meta_c.beat_offset_sec,
+            mix_in_sec: meta_c.mix_in_sec,
+            mix_out_sec: meta_c.mix_out_sec,
+            loudness_db: meta_c.loudness_db,
+            energy: meta_c.energy,
+            bass_ratio: meta_c.bass_ratio,
+            brightness: meta_c.brightness,
+            percussiveness: meta_c.percussiveness,
         };
 
-        unsafe { ffi::free_track_metadata(meta_c) };
+        unsafe { ffi::free_track_analysis_v2(meta_c) };
         Some(result)
     }
 

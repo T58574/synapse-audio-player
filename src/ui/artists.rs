@@ -82,6 +82,14 @@ mod tests {
             waveform: vec![],
             size: 0,
             mod_time: 0,
+            beat_offset_sec: 0.0,
+            mix_in_sec: 0.0,
+            mix_out_sec: 92.0,
+            loudness_db: -14.0,
+            energy: 0.5,
+            bass_ratio: 0.33,
+            brightness: 0.5,
+            percussiveness: 0.5,
         };
         let cards = build_artist_cards(&[track("A, B"), track("B")]);
         assert_eq!(cards.len(), 2);

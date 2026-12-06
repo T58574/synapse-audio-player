@@ -8,6 +8,7 @@ use std::sync::Arc;
 pub enum View {
     Library,
     Wave,
+    Mixes,
     Artists,
     ArtistDetail,
     Settings,

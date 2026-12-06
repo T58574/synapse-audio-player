@@ -125,6 +125,14 @@ mod tests {
             waveform: vec![0.0, 0.5, 1.0],
             size: 5000,
             mod_time: 12345,
+            beat_offset_sec: 0.0,
+            mix_in_sec: 0.0,
+            mix_out_sec: 112.0,
+            loudness_db: -14.0,
+            energy: 0.5,
+            bass_ratio: 0.33,
+            brightness: 0.5,
+            percussiveness: 0.5,
         };
 
         manager.upsert_track(&track).expect("upsert");

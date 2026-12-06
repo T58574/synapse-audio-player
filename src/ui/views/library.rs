@@ -96,6 +96,25 @@ pub fn sidebar(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement 
             },
         ))
         .child(nav_item(
+            "nav-mixes",
+            "DJ Миксы",
+            view == View::Mixes,
+            text,
+            dim,
+            hover,
+            {
+                let app = app.clone();
+                move |_, cx| {
+                    app.update(cx, |state, cx| {
+                        state.show_search = false;
+                        state.selected_playlist = None;
+                        state.set_view(View::Mixes);
+                        cx.notify();
+                    });
+                }
+            },
+        ))
+        .child(nav_item(
             "nav-artists",
             "Артисты",
             view == View::Artists || view == View::ArtistDetail,

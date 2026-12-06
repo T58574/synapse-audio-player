@@ -3,6 +3,7 @@
 pub mod artists;
 pub mod equalizer;
 pub mod library;
+pub mod mixes;
 pub mod player;
 pub mod settings;
 
@@ -358,6 +359,7 @@ impl RootView {
 
         let content = match view {
             View::Library | View::Wave => library::view(self, cx).into_any_element(),
+            View::Mixes => mixes::view(self, cx).into_any_element(),
             View::Artists => artists::view(self, cx).into_any_element(),
             View::ArtistDetail => artists::detail_view(self, cx).into_any_element(),
             View::Settings => settings::view(self, cx).into_any_element(),

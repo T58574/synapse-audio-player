@@ -12,6 +12,10 @@ pub struct TrackItem {
     pub key_signature: String,
     pub duration_sec: f64,
     pub waveform: Vec<f32>,
+    pub beat_offset_sec: f64,
+    pub mix_in_sec: f64,
+    pub mix_out_sec: f64,
+    pub loudness_db: f64,
 }
 
 pub struct PlayerState {
@@ -46,6 +50,7 @@ impl PlayerState {
     }
 
     pub fn play_track(&mut self, track: TrackItem) -> bool {
+        let prev_slot = self.active_slot;
         let target_slot = if self.automix {
             1 - self.active_slot
         } else {
@@ -59,7 +64,19 @@ impl PlayerState {
         self.audio.set_volume(target_slot, self.volume);
         self.audio.set_eq10(target_slot, &self.eq10);
         self.audio.set_dsp(target_slot, &self.dsp);
-        self.audio.play(target_slot);
+        self.audio.set_track_mix_info(
+            target_slot,
+            track.bpm,
+            track.beat_offset_sec,
+            track.loudness_db,
+        );
+
+        if self.automix && self.is_playing && prev_slot != target_slot {
+            self.audio
+                .start_smart_transition(prev_slot, target_slot, track.mix_in_sec);
+        } else {
+            self.audio.play(target_slot);
+        }
 
         if let Some(prev) = self.current_track.take() {
             self.history.push(prev);
@@ -140,6 +157,10 @@ mod tests {
             key_signature: "8A".to_string(),
             duration_sec: 210.0,
             waveform: vec![0.1, 0.5, 0.9],
+            beat_offset_sec: 0.0,
+            mix_in_sec: 0.0,
+            mix_out_sec: 200.0,
+            loudness_db: -14.0,
         };
 
         let t2 = TrackItem {
@@ -152,6 +173,10 @@ mod tests {
             key_signature: "11B".to_string(),
             duration_sec: 185.0,
             waveform: vec![0.2, 0.4, 0.8],
+            beat_offset_sec: 0.0,
+            mix_in_sec: 0.0,
+            mix_out_sec: 175.0,
+            loudness_db: -14.0,
         };
 
         player.queue_track(t1.clone());
@@ -196,6 +221,10 @@ mod tests {
             key_signature: "8A".to_string(),
             duration_sec: 100.0,
             waveform: vec![],
+            beat_offset_sec: 0.0,
+            mix_in_sec: 0.0,
+            mix_out_sec: 90.0,
+            loudness_db: -14.0,
         });
         player.toggle_play();
         assert!(player.is_playing);

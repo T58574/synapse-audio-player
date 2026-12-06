@@ -16,6 +16,14 @@ pub struct TrackAnalysis {
     pub bpm: f64,
     pub key_signature: String,
     pub waveform: Vec<f32>,
+    pub beat_offset_sec: f64,
+    pub mix_in_sec: f64,
+    pub mix_out_sec: f64,
+    pub loudness_db: f64,
+    pub energy: f32,
+    pub bass_ratio: f32,
+    pub brightness: f32,
+    pub percussiveness: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

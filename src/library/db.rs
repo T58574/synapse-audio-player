@@ -20,6 +20,22 @@ pub struct TrackRecord {
     pub waveform: Vec<f32>,
     pub size: i64,
     pub mod_time: i64,
+    #[serde(default)]
+    pub beat_offset_sec: f64,
+    #[serde(default)]
+    pub mix_in_sec: f64,
+    #[serde(default)]
+    pub mix_out_sec: f64,
+    #[serde(default)]
+    pub loudness_db: f64,
+    #[serde(default)]
+    pub energy: f32,
+    #[serde(default)]
+    pub bass_ratio: f32,
+    #[serde(default)]
+    pub brightness: f32,
+    #[serde(default)]
+    pub percussiveness: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -161,7 +177,15 @@ impl LibraryDb {
                 duration_sec REAL NOT NULL,
                 waveform_blob BLOB NOT NULL,
                 size INTEGER NOT NULL,
-                mod_time INTEGER NOT NULL
+                mod_time INTEGER NOT NULL,
+                beat_offset_sec REAL NOT NULL DEFAULT 0.0,
+                mix_in_sec REAL NOT NULL DEFAULT 0.0,
+                mix_out_sec REAL NOT NULL DEFAULT 0.0,
+                loudness_db REAL NOT NULL DEFAULT -14.0,
+                energy REAL NOT NULL DEFAULT 0.5,
+                bass_ratio REAL NOT NULL DEFAULT 0.33,
+                brightness REAL NOT NULL DEFAULT 0.5,
+                percussiveness REAL NOT NULL DEFAULT 0.5
             );
 
             CREATE TABLE IF NOT EXISTS playlists (
@@ -184,6 +208,21 @@ impl LibraryDb {
             CREATE INDEX IF NOT EXISTS idx_playlist_tracks_order 
                 ON playlist_tracks(playlist_id, sort_order);",
         )?;
+
+        // Idempotent migrations for pre-existing library.db files.
+        let migrations = [
+            "ALTER TABLE tracks ADD COLUMN beat_offset_sec REAL NOT NULL DEFAULT 0.0",
+            "ALTER TABLE tracks ADD COLUMN mix_in_sec REAL NOT NULL DEFAULT 0.0",
+            "ALTER TABLE tracks ADD COLUMN mix_out_sec REAL NOT NULL DEFAULT 0.0",
+            "ALTER TABLE tracks ADD COLUMN loudness_db REAL NOT NULL DEFAULT -14.0",
+            "ALTER TABLE tracks ADD COLUMN energy REAL NOT NULL DEFAULT 0.5",
+            "ALTER TABLE tracks ADD COLUMN bass_ratio REAL NOT NULL DEFAULT 0.33",
+            "ALTER TABLE tracks ADD COLUMN brightness REAL NOT NULL DEFAULT 0.5",
+            "ALTER TABLE tracks ADD COLUMN percussiveness REAL NOT NULL DEFAULT 0.5",
+        ];
+        for sql in migrations {
+            let _ = conn.execute(sql, []);
+        }
         Ok(())
     }
 
@@ -283,7 +322,9 @@ impl LibraryDb {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT file_path, title, artist, genre, mood, bpm, key_signature,
-                    duration_sec, waveform_blob, size, mod_time
+                    duration_sec, waveform_blob, size, mod_time,
+                    beat_offset_sec, mix_in_sec, mix_out_sec, loudness_db,
+                    energy, bass_ratio, brightness, percussiveness
              FROM tracks
              ORDER BY artist ASC, title ASC",
         )?;
@@ -302,6 +343,14 @@ impl LibraryDb {
                 waveform: decode_waveform(&blob),
                 size: row.get(9)?,
                 mod_time: row.get(10)?,
+                beat_offset_sec: row.get(11)?,
+                mix_in_sec: row.get(12)?,
+                mix_out_sec: row.get(13)?,
+                loudness_db: row.get(14)?,
+                energy: row.get::<_, f64>(15)? as f32,
+                bass_ratio: row.get::<_, f64>(16)? as f32,
+                brightness: row.get::<_, f64>(17)? as f32,
+                percussiveness: row.get::<_, f64>(18)? as f32,
             })
         })?;
 
@@ -316,7 +365,9 @@ impl LibraryDb {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT file_path, title, artist, genre, mood, bpm, key_signature,
-                    duration_sec, waveform_blob, size, mod_time
+                    duration_sec, waveform_blob, size, mod_time,
+                    beat_offset_sec, mix_in_sec, mix_out_sec, loudness_db,
+                    energy, bass_ratio, brightness, percussiveness
              FROM tracks
              WHERE file_path = ?1",
         )?;
@@ -336,6 +387,14 @@ impl LibraryDb {
                     waveform: decode_waveform(&blob),
                     size: row.get(9)?,
                     mod_time: row.get(10)?,
+                    beat_offset_sec: row.get(11)?,
+                    mix_in_sec: row.get(12)?,
+                    mix_out_sec: row.get(13)?,
+                    loudness_db: row.get(14)?,
+                    energy: row.get::<_, f64>(15)? as f32,
+                    bass_ratio: row.get::<_, f64>(16)? as f32,
+                    brightness: row.get::<_, f64>(17)? as f32,
+                    percussiveness: row.get::<_, f64>(18)? as f32,
                 })
             })
             .optional()?;
@@ -350,8 +409,10 @@ impl LibraryDb {
         conn.execute(
             "INSERT INTO tracks (
                 file_path, title, artist, genre, mood, bpm,
-                key_signature, duration_sec, waveform_blob, size, mod_time
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                key_signature, duration_sec, waveform_blob, size, mod_time,
+                beat_offset_sec, mix_in_sec, mix_out_sec, loudness_db,
+                energy, bass_ratio, brightness, percussiveness
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
             ON CONFLICT(file_path) DO UPDATE SET
                 title = excluded.title,
                 artist = excluded.artist,
@@ -362,7 +423,15 @@ impl LibraryDb {
                 duration_sec = excluded.duration_sec,
                 waveform_blob = excluded.waveform_blob,
                 size = excluded.size,
-                mod_time = excluded.mod_time",
+                mod_time = excluded.mod_time,
+                beat_offset_sec = excluded.beat_offset_sec,
+                mix_in_sec = excluded.mix_in_sec,
+                mix_out_sec = excluded.mix_out_sec,
+                loudness_db = excluded.loudness_db,
+                energy = excluded.energy,
+                bass_ratio = excluded.bass_ratio,
+                brightness = excluded.brightness,
+                percussiveness = excluded.percussiveness",
             params![
                 track.file_path,
                 track.title,
@@ -375,6 +444,14 @@ impl LibraryDb {
                 wf_blob,
                 track.size,
                 track.mod_time,
+                track.beat_offset_sec,
+                track.mix_in_sec,
+                track.mix_out_sec,
+                track.loudness_db,
+                track.energy as f64,
+                track.bass_ratio as f64,
+                track.brightness as f64,
+                track.percussiveness as f64,
             ],
         )?;
 
@@ -529,6 +606,14 @@ mod tests {
             waveform: vec![0.1, 0.5, 0.9, 0.2],
             size: 1048576,
             mod_time: 1700000000,
+            beat_offset_sec: 0.12,
+            mix_in_sec: 4.0,
+            mix_out_sec: 198.0,
+            loudness_db: -12.5,
+            energy: 0.72,
+            bass_ratio: 0.65,
+            brightness: 0.55,
+            percussiveness: 0.80,
         }
     }
 

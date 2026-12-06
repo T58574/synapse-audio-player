@@ -44,13 +44,13 @@ pub fn collect_audio_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Extract audio analysis (duration, bpm, key, waveform) directly via C++ FFI.
+/// Extract extended audio analysis (duration, bpm, key, waveform, beatgrid, cues, acoustics) directly via C++ FFI.
 pub fn analyze_audio_file(file_path: &str) -> Option<TrackAnalysis> {
     let c_path = CString::new(file_path).ok()?;
-    let meta_c = unsafe { ffi::analyze_file(c_path.as_ptr()) };
+    let meta_c = unsafe { ffi::analyze_file_v2(c_path.as_ptr()) };
 
     if meta_c.duration_sec <= 0.0 {
-        unsafe { ffi::free_track_metadata(meta_c) };
+        unsafe { ffi::free_track_analysis_v2(meta_c) };
         return None;
     }
 
@@ -76,9 +76,17 @@ pub fn analyze_audio_file(file_path: &str) -> Option<TrackAnalysis> {
         bpm: meta_c.bpm.round(),
         key_signature,
         waveform,
+        beat_offset_sec: meta_c.beat_offset_sec,
+        mix_in_sec: meta_c.mix_in_sec,
+        mix_out_sec: meta_c.mix_out_sec,
+        loudness_db: meta_c.loudness_db,
+        energy: meta_c.energy,
+        bass_ratio: meta_c.bass_ratio,
+        brightness: meta_c.brightness,
+        percussiveness: meta_c.percussiveness,
     };
 
-    unsafe { ffi::free_track_metadata(meta_c) };
+    unsafe { ffi::free_track_analysis_v2(meta_c) };
     Some(result)
 }
 
@@ -131,6 +139,14 @@ impl LibraryScanner {
             waveform: analysis.waveform,
             size,
             mod_time,
+            beat_offset_sec: analysis.beat_offset_sec,
+            mix_in_sec: analysis.mix_in_sec,
+            mix_out_sec: analysis.mix_out_sec,
+            loudness_db: analysis.loudness_db,
+            energy: analysis.energy,
+            bass_ratio: analysis.bass_ratio,
+            brightness: analysis.brightness,
+            percussiveness: analysis.percussiveness,
         })
     }
 
@@ -162,7 +178,7 @@ impl LibraryScanner {
             let path_str = file.to_string_lossy().to_string();
 
             if let Ok(Some(cached)) = self.db.get_track(&path_str) {
-                if cached.size == size && cached.mod_time == mod_time {
+                if cached.size == size && cached.mod_time == mod_time && cached.mix_out_sec > 0.0 {
                     // Cache hit - audio decoding skipped!
                     if cached.title.is_empty()
                         || cached.artist == "Unknown Artist"

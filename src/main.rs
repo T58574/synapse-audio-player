@@ -4,6 +4,7 @@ pub mod audio;
 pub mod diagnostics;
 pub mod library;
 pub mod logger;
+pub mod mix;
 pub mod state;
 pub mod ui;
 

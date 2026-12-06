@@ -5,6 +5,9 @@ use crate::audio::{AudioDevice, AudioManager, DspParams};
 use crate::library::{
     extract_metadata, AudioMetadata, LibraryManager, PlaylistRecord, TrackRecord,
 };
+use crate::mix::{
+    build_style_cards, classify_library, plan_mix_queue, profiles::profile_for, StyleCard, StyleId,
+};
 use crate::state::{PlayerState, TrackItem};
 
 use super::artists::{self, ArtistCard};
@@ -34,6 +37,8 @@ pub struct AppState {
     pub filtered: Vec<usize>,
     pub playlists: Vec<PlaylistRecord>,
     pub artists: Vec<ArtistCard>,
+    pub style_cards: Vec<StyleCard>,
+    pub active_mix_style: Option<StyleId>,
     pub selected_playlist: Option<String>,
     pub search: String,
     pub search_input: Entity<InputState>,
@@ -112,6 +117,7 @@ impl AppState {
 
         let playlists = library.get_playlists().unwrap_or_default();
         let artists = artists::build_artist_cards(&tracks);
+        let style_cards = build_style_cards(&tracks);
         let filtered = (0..tracks.len()).collect();
         let devices = audio.get_audio_devices();
 
@@ -142,6 +148,8 @@ impl AppState {
             filtered,
             playlists,
             artists,
+            style_cards,
+            active_mix_style: None,
             selected_playlist: None,
             search: String::new(),
             search_input,
@@ -230,7 +238,22 @@ impl AppState {
             } else {
                 0.25
             };
-            let at_end = (duration > 0.0 && position >= duration - threshold)
+            let trigger_point = if self.automix {
+                let mix_out = self
+                    .player
+                    .current_track
+                    .as_ref()
+                    .map(|t| t.mix_out_sec)
+                    .unwrap_or(0.0);
+                if mix_out > duration * 0.6 && mix_out < duration {
+                    (mix_out - threshold).max(duration * 0.55)
+                } else {
+                    duration - threshold
+                }
+            } else {
+                duration - threshold
+            };
+            let at_end = (duration > 0.0 && position >= trigger_point)
                 || (position > 0.5 && !engine_playing);
             if at_end {
                 if self.repeat {
@@ -325,6 +348,7 @@ impl AppState {
         self.tracks = tracks;
         self.playlists = self.library.get_playlists().unwrap_or_default();
         self.artists = artists::build_artist_cards(&self.tracks);
+        self.style_cards = build_style_cards(&self.tracks);
         self.refresh_filter();
     }
 
@@ -573,6 +597,7 @@ impl AppState {
     }
 
     fn start_track(&mut self, track: TrackRecord) {
+        self.active_mix_style = None;
         let item = TrackItem {
             file_path: track.file_path.clone(),
             title: track.title.clone(),
@@ -583,6 +608,10 @@ impl AppState {
             key_signature: track.key_signature.clone(),
             duration_sec: track.duration_sec,
             waveform: Vec::new(),
+            beat_offset_sec: track.beat_offset_sec,
+            mix_in_sec: track.mix_in_sec,
+            mix_out_sec: track.mix_out_sec,
+            loudness_db: track.loudness_db,
         };
         if !self.player.play_track(item) {
             self.status = format!("Playback failed (unreadable or missing file): {}", track.title);
@@ -650,6 +679,13 @@ impl AppState {
     }
 
     pub fn play_next(&mut self) {
+        // Endless style-mix refill: when the planned queue runs out, generate a fresh wave.
+        if self.player.queue.is_empty() {
+            if let Some(style_id) = self.active_mix_style {
+                self.refill_style_mix_queue(style_id);
+            }
+        }
+
         let max_attempts = (self.player.queue.len() + self.filtered.len()).max(1);
         let mut attempts = 0;
 
@@ -714,7 +750,10 @@ impl AppState {
     }
 
     fn track_item(&self, index: usize) -> TrackItem {
-        let track = &self.tracks[index];
+        Self::record_to_item(&self.tracks[index])
+    }
+
+    fn record_to_item(track: &TrackRecord) -> TrackItem {
         TrackItem {
             file_path: track.file_path.clone(),
             title: track.title.clone(),
@@ -725,7 +764,76 @@ impl AppState {
             key_signature: track.key_signature.clone(),
             duration_sec: track.duration_sec,
             waveform: Vec::new(),
+            beat_offset_sec: track.beat_offset_sec,
+            mix_in_sec: track.mix_in_sec,
+            mix_out_sec: track.mix_out_sec,
+            loudness_db: track.loudness_db,
         }
+    }
+
+    fn refill_style_mix_queue(&mut self, style_id: StyleId) {
+        let assignments = classify_library(&self.tracks);
+        let pool: Vec<TrackRecord> = self
+            .tracks
+            .iter()
+            .filter(|t| assignments.get(&t.file_path) == Some(&style_id))
+            .cloned()
+            .collect();
+        if pool.is_empty() {
+            return;
+        }
+        let profile = profile_for(style_id);
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x5A17_1234);
+        let planned = plan_mix_queue(&pool, profile, seed);
+        for track in planned {
+            self.player.queue_track(Self::record_to_item(&track));
+        }
+    }
+
+    /// Launch an automated DJ-mixed set for the chosen style card.
+    pub fn start_style_mix(&mut self, style_id: StyleId) {
+        let profile = profile_for(style_id);
+        self.active_mix_style = Some(style_id);
+        self.player.queue.clear();
+        self.refill_style_mix_queue(style_id);
+
+        if self.player.queue.is_empty() {
+            self.status = format!("Нет треков для стиля «{}»", profile.title);
+            return;
+        }
+
+        // Configure engine automix profile tailored to this style
+        self.automix = true;
+        self.crossfade = profile.crossfade_sec;
+        self.player.set_automix(true);
+        self.player.set_crossfade(profile.crossfade_sec);
+        self.audio.set_automix_profile(
+            profile.transition_mode as i32,
+            profile.crossfade_sec,
+            profile.beat_sync,
+            profile.bass_swap,
+        );
+        let _ = self.library.set_setting("automix", "true");
+        let _ = self
+            .library
+            .set_setting("crossfade", &profile.crossfade_sec.to_string());
+
+        let count = self.player.queue.len();
+        self.play_next();
+        self.status = format!(
+            "DJ-микс «{}» · {} треков · {}",
+            profile.title, count, profile.mix_label
+        );
+        diagnostics::line(&format!(
+            "start_style_mix: style={} tracks={} mode={:?} cf={}s",
+            style_id.as_str(),
+            count,
+            profile.transition_mode,
+            profile.crossfade_sec
+        ));
     }
 
     fn sync_from_player(&mut self) {
