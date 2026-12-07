@@ -134,6 +134,26 @@ pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
                     h_flex()
                         .gap_3()
                         .items_center()
+                        .child(div().w(px(140.)).text_sm().text_color(text).child("Волны микса"))
+                        .child(
+                            Button::new("mix-waves-toggle")
+                                .small()
+                                .label(if state.show_mix_waves { "Вкл" } else { "Выкл" })
+                                .on_click({
+                                    let app = app.clone();
+                                    move |_, _, cx| {
+                                        app.update(cx, |state, cx| {
+                                            state.toggle_mix_waves();
+                                            cx.notify();
+                                        });
+                                    }
+                                }),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .items_center()
                         .child(div().w(px(140.)).text_sm().text_color(text).child("Автомикс"))
                         .child(
                             Button::new("automix-toggle")

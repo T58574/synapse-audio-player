@@ -23,6 +23,7 @@ pub struct PlayerState {
     pub active_slot: usize,
     pub current_track: Option<TrackItem>,
     pub deck_tracks: [Option<TrackItem>; 2],
+    pub preloaded_path: [Option<String>; 2],
     pub queue: VecDeque<TrackItem>,
     pub history: Vec<TrackItem>,
     pub is_playing: bool,
@@ -40,6 +41,7 @@ impl PlayerState {
             active_slot: 0,
             current_track: None,
             deck_tracks: [None, None],
+            preloaded_path: [None, None],
             queue: VecDeque::new(),
             history: Vec::new(),
             is_playing: false,
@@ -59,19 +61,26 @@ impl PlayerState {
             0
         };
 
-        if !self.audio.load_track(target_slot, &track.file_path) {
-            return false;
+        let already_preloaded = self.preloaded_path[target_slot].as_deref()
+            == Some(track.file_path.as_str())
+            && self.audio.get_deck_live_state(target_slot).is_preloaded != 0;
+
+        if !already_preloaded {
+            if !self.audio.load_track(target_slot, &track.file_path) {
+                return false;
+            }
+            self.audio.set_track_mix_info(
+                target_slot,
+                track.bpm,
+                track.beat_offset_sec,
+                track.loudness_db,
+            );
         }
+        self.preloaded_path[target_slot] = None;
 
         self.audio.set_volume(target_slot, self.volume);
         self.audio.set_eq10(target_slot, &self.eq10);
         self.audio.set_dsp(target_slot, &self.dsp);
-        self.audio.set_track_mix_info(
-            target_slot,
-            track.bpm,
-            track.beat_offset_sec,
-            track.loudness_db,
-        );
 
         if self.automix && self.is_playing && prev_slot != target_slot {
             self.audio

@@ -1,5 +1,6 @@
 //! Small value types shared between the state entity and the views.
 
+use crate::state::TrackItem;
 use gpui_kit::*;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,6 +24,11 @@ pub enum UiMsg {
         image: Option<Arc<Image>>,
     },
     FolderPicked(Option<PathBuf>),
+    TrackPreloaded {
+        slot: usize,
+        track: TrackItem,
+        ok: bool,
+    },
 }
 
 /// Mirror of what the player card shows. Owned by `AppState`, read by the views.

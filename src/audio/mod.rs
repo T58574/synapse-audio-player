@@ -212,6 +212,28 @@ impl AudioManager {
         }
     }
 
+    pub fn preload_track(
+        &self,
+        slot: usize,
+        file_path: &str,
+        bpm: f64,
+        beat_offset_sec: f64,
+        loudness_db: f64,
+    ) -> bool {
+        let Ok(c_path) = CString::new(file_path) else {
+            return false;
+        };
+        unsafe {
+            ffi::preload_track(
+                slot as i32,
+                c_path.as_ptr(),
+                bpm,
+                beat_offset_sec,
+                loudness_db,
+            ) != 0
+        }
+    }
+
     pub fn start_smart_transition(&self, from_slot: usize, to_slot: usize, target_in_sec: f64) {
         unsafe {
             ffi::start_smart_transition(from_slot as i32, to_slot as i32, target_in_sec.max(0.0));

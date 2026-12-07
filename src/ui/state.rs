@@ -40,6 +40,8 @@ pub struct AppState {
     pub style_cards: Vec<StyleCard>,
     pub active_mix_style: Option<StyleId>,
     pub mix_bars: i32,
+    pub show_mix_waves: bool,
+    preload_inflight: Option<(usize, String)>,
     pub deck_live: [DeckLiveStateC; 2],
     pub deck_waveforms: [DeckWaveformWindow; 2],
     pub selected_playlist: Option<String>,
@@ -133,6 +135,7 @@ impl AppState {
             .unwrap_or(4.0);
         let automix = setting("automix").map(|v| v == "true").unwrap_or(false);
         let visualizer = setting("visualizer").map(|v| v == "true").unwrap_or(true);
+        let show_mix_waves = setting("show_mix_waves").map(|v| v == "true").unwrap_or(true);
         let device_id = setting("device").unwrap_or_else(|| {
             devices
                 .iter()
@@ -154,6 +157,8 @@ impl AppState {
             style_cards,
             active_mix_style: None,
             mix_bars: 8,
+            show_mix_waves,
+            preload_inflight: None,
             deck_live: [DeckLiveStateC::default(), DeckLiveStateC::default()],
             deck_waveforms: [DeckWaveformWindow::default(), DeckWaveformWindow::default()],
             selected_playlist: None,
@@ -238,15 +243,35 @@ impl AppState {
                 changed |= self.update_spectrum(slot);
             }
 
-            // Update VirtualDJ dual-deck telemetry & RGB scrolling waveforms when viewing DJ Mixes
-            if self.view == View::Mixes {
+            let active_live = self.audio.get_deck_live_state(slot);
+            let other_slot = 1 - slot;
+            let other_live = self.audio.get_deck_live_state(other_slot);
+            self.deck_live[slot] = active_live;
+            self.deck_live[other_slot] = other_live;
+
+            let is_transitioning =
+                active_live.mixer_state == 1 || active_live.mixer_state == 3;
+
+            // Background-preload the next queued track into the idle deck so transitions never hitch
+            if self.automix && !is_transitioning {
+                self.preload_next_in_background();
+            }
+
+            // Update RGB scrolling waveforms only when visible in Mixes view
+            if self.view == View::Mixes && self.show_mix_waves {
                 for d in 0..2 {
-                    let live = self.audio.get_deck_live_state(d);
-                    self.deck_live[d] = live;
+                    let live = self.deck_live[d];
                     if live.duration_sec > 0.0 {
+                        let center = if live.is_playing != 0 {
+                            live.position_sec
+                        } else if live.drop_in_sec > 0.0 {
+                            live.drop_in_sec
+                        } else {
+                            0.0
+                        };
                         self.deck_waveforms[d] = self.audio.get_deck_waveform_window(
                             d,
-                            live.position_sec,
+                            center,
                             12.0,
                             128,
                         );
@@ -257,21 +282,46 @@ impl AppState {
 
             let engine_playing = self.audio.is_playing(slot);
             let duration = self.playback.duration;
-            let current_bpm = self.playback.bpm;
-            let bar_mix_dur = if self.automix
-                && self.active_mix_style.map(|s| profile_for(s).beat_sync).unwrap_or(false)
-                && current_bpm >= 50.0
-            {
-                ((self.mix_bars * 4) as f64 * (60.0 / current_bpm)).clamp(3.0, 40.0)
+            let is_beat_sync_mix = self.automix
+                && self
+                    .active_mix_style
+                    .map(|s| profile_for(s).beat_sync)
+                    .unwrap_or(false);
+            let effective_bpm = if active_live.bpm >= 50.0 {
+                active_live.bpm
             } else {
-                self.crossfade
+                self.playback.bpm
             };
-            let threshold = if self.automix {
-                bar_mix_dur.min(duration * 0.4).max(0.5)
-            } else {
-                0.25
-            };
-            let trigger_point = if self.automix {
+            let trigger_point = if is_beat_sync_mix && effective_bpm >= 50.0 {
+                let beat_sec = 60.0 / effective_bpm;
+                let auto_bars = if other_live.is_preloaded != 0
+                    && other_live.drop_in_sec >= 8.0 * 4.0 * beat_sec
+                {
+                    16
+                } else {
+                    8
+                };
+                let mix_dur = (auto_bars as f64 * 4.0 * beat_sec).clamp(6.0, 40.0);
+                let half_mix_dur = mix_dur * 0.5;
+                let outro_phrase = active_live.outro_phrase_sec;
+                if outro_phrase > duration * 0.45 && outro_phrase < duration - 2.0 {
+                    // Align transition midpoint (bass-swap / drop) with the outro phrase boundary
+                    (outro_phrase - half_mix_dur).max(duration * 0.40)
+                } else {
+                    let mix_out = self
+                        .player
+                        .current_track
+                        .as_ref()
+                        .map(|t| t.mix_out_sec)
+                        .unwrap_or(0.0);
+                    if mix_out > duration * 0.55 && mix_out < duration {
+                        (mix_out - mix_dur).max(duration * 0.45)
+                    } else {
+                        (duration - mix_dur).max(duration * 0.5)
+                    }
+                }
+            } else if self.automix {
+                let threshold = self.crossfade.min(duration * 0.4).max(0.5);
                 let mix_out = self
                     .player
                     .current_track
@@ -284,10 +334,11 @@ impl AppState {
                     duration - threshold
                 }
             } else {
-                duration - threshold
+                duration - 0.25
             };
-            let at_end = (duration > 0.0 && position >= trigger_point)
-                || (position > 0.5 && !engine_playing);
+            let at_end = !is_transitioning
+                && ((duration > 0.0 && position >= trigger_point)
+                    || (position > 0.5 && !engine_playing));
             if at_end {
                 if self.repeat {
                     self.audio.seek(slot, 0.0);
@@ -363,6 +414,21 @@ impl AppState {
                     changed = true;
                 }
                 UiMsg::FolderPicked(None) => {}
+                UiMsg::TrackPreloaded { slot, track, ok } => {
+                    if self
+                        .preload_inflight
+                        .as_ref()
+                        .map(|(s, p)| *s == slot && p == &track.file_path)
+                        .unwrap_or(false)
+                    {
+                        self.preload_inflight = None;
+                    }
+                    if ok && slot != self.player.active_slot {
+                        self.player.preloaded_path[slot] = Some(track.file_path.clone());
+                        self.player.deck_tracks[slot] = Some(track);
+                        changed = true;
+                    }
+                }
             }
         }
         changed
@@ -824,6 +890,56 @@ impl AppState {
         for track in planned {
             self.player.queue_track(Self::record_to_item(&track));
         }
+    }
+
+    fn preload_next_in_background(&mut self) {
+        if self.player.queue.is_empty() {
+            if let Some(style_id) = self.active_mix_style {
+                self.refill_style_mix_queue(style_id);
+            }
+        }
+        let Some(next) = self.player.queue.front().cloned() else {
+            return;
+        };
+        let target_slot = 1 - self.player.active_slot;
+        if self.player.preloaded_path[target_slot].as_deref() == Some(next.file_path.as_str()) {
+            return;
+        }
+        if self
+            .preload_inflight
+            .as_ref()
+            .map(|(s, p)| *s == target_slot && p == &next.file_path)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        self.preload_inflight = Some((target_slot, next.file_path.clone()));
+        let audio = self.audio.clone();
+        let pending = self.pending.clone();
+        self.rt.spawn_blocking(move || {
+            let ok = audio.preload_track(
+                target_slot,
+                &next.file_path,
+                next.bpm,
+                next.beat_offset_sec,
+                next.loudness_db,
+            );
+            pending.lock().unwrap().push(UiMsg::TrackPreloaded {
+                slot: target_slot,
+                track: next,
+                ok,
+            });
+        });
+    }
+
+    pub fn toggle_mix_waves(&mut self) {
+        self.show_mix_waves = !self.show_mix_waves;
+        self.library
+            .set_setting(
+                "show_mix_waves",
+                if self.show_mix_waves { "true" } else { "false" },
+            )
+            .ok();
     }
 
     pub fn set_mix_bars(&mut self, bars: i32) {
