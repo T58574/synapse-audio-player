@@ -23,6 +23,7 @@ use std::time::Duration;
 
 const TICK_MIX_WAVES: Duration = Duration::from_millis(16);
 const TICK_PLAYING: Duration = Duration::from_millis(33);
+const TICK_MINIMIZED: Duration = Duration::from_millis(100);
 const TICK_IDLE: Duration = Duration::from_millis(250);
 pub const SPECTRUM_BANDS: usize = 64;
 
@@ -42,6 +43,8 @@ pub struct AppState {
     pub active_mix_style: Option<StyleId>,
     pub mix_bars: i32,
     pub show_mix_waves: bool,
+    pub window_minimized: bool,
+    pub window_active: bool,
     preload_inflight: Option<(usize, String)>,
     pub deck_live: [DeckLiveStateC; 2],
     pub deck_waveforms: [DeckWaveformWindow; 2],
@@ -159,6 +162,8 @@ impl AppState {
             active_mix_style: None,
             mix_bars: 8,
             show_mix_waves,
+            window_minimized: false,
+            window_active: window.is_window_active(),
             preload_inflight: None,
             deck_live: [DeckLiveStateC::default(), DeckLiveStateC::default()],
             deck_waveforms: [DeckWaveformWindow::default(), DeckWaveformWindow::default()],
@@ -203,6 +208,30 @@ impl AppState {
         state.refresh_filter();
 
         state.scan_default();
+
+        cx.observe_window_bounds(window, |this: &mut Self, window, cx| {
+            let vp = window.viewport_size();
+            let minimized = f32::from(vp.width) <= 1.0 || f32::from(vp.height) <= 1.0;
+            if this.window_minimized != minimized {
+                this.window_minimized = minimized;
+                if !minimized {
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
+
+        cx.observe_window_activation(window, |this: &mut Self, window, cx| {
+            let active = window.is_window_active();
+            if this.window_active != active {
+                this.window_active = active;
+                if active {
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
+
         state.spawn_ticker(cx);
         state
     }
@@ -215,7 +244,12 @@ impl AppState {
                 .read_with(cx, |state: &Self, _| {
                     if !state.player.is_playing {
                         TICK_IDLE
-                    } else if state.view == View::Mixes && state.show_mix_waves {
+                    } else if state.window_minimized {
+                        TICK_MINIMIZED
+                    } else if state.view == View::Mixes
+                        && state.show_mix_waves
+                        && state.window_active
+                    {
                         TICK_MIX_WAVES
                     } else {
                         TICK_PLAYING
@@ -224,7 +258,7 @@ impl AppState {
                 .unwrap_or(TICK_IDLE);
             cx.background_executor().timer(delay).await;
             let ok = this.update(cx, |state, cx| {
-                if state.tick() {
+                if state.tick() && !state.window_minimized {
                     cx.notify();
                 }
             });
@@ -241,13 +275,17 @@ impl AppState {
         if self.player.is_playing {
             let slot = self.player.active_slot;
             let position = self.audio.get_position(slot);
-            if (position - self.playback.position).abs() > 0.02 {
-                self.playback.position = position;
-                changed = true;
-            }
+            if !self.window_minimized {
+                if (position - self.playback.position).abs() > 0.02 {
+                    self.playback.position = position;
+                    changed = true;
+                }
 
-            if self.visualizer {
-                changed |= self.update_spectrum(slot);
+                if self.visualizer {
+                    changed |= self.update_spectrum(slot);
+                }
+            } else {
+                self.playback.position = position;
             }
 
             let active_live = self.audio.get_deck_live_state(slot);
@@ -264,8 +302,8 @@ impl AppState {
                 self.preload_next_in_background();
             }
 
-            // Update RGB scrolling waveforms only when visible in Mixes view
-            if self.view == View::Mixes && self.show_mix_waves {
+            // Update RGB scrolling waveforms only when window is visible in Mixes view
+            if !self.window_minimized && self.view == View::Mixes && self.show_mix_waves {
                 for d in 0..2 {
                     let live = self.deck_live[d];
                     if live.duration_sec > 0.0 {
