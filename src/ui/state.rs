@@ -281,7 +281,7 @@ impl AppState {
                             d,
                             center,
                             eff_window,
-                            640,
+                            280,
                         );
                     }
                 }
