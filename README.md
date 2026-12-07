@@ -1,4 +1,10 @@
+<p align="left">
+  <img src="assets/icon.svg" width="56" height="56" alt="Synapse icon" align="left" style="margin-right: 14px;" />
+</p>
+
 # SYNAPSE // Audio Player & Auto-DJ Workstation
+
+<br clear="left"/>
 <img width="1280" height="800" alt="image" src="https://github.com/user-attachments/assets/e5212197-8697-47d2-906f-5a312a9b8900" />
 
 Native desktop music player and hands-free Auto-DJ workstation built with **Rust**, **GPUI**, and the **Synapse C++ DSP Audio Engine**.
