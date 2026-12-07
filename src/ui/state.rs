@@ -276,11 +276,12 @@ impl AppState {
                         } else {
                             0.0
                         };
+                        let eff_window = 8.0 * live.tempo_ratio.clamp(0.75, 1.35);
                         self.deck_waveforms[d] = self.audio.get_deck_waveform_window(
                             d,
                             center,
-                            8.0,
-                            320,
+                            eff_window,
+                            640,
                         );
                     }
                 }

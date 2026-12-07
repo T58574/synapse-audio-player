@@ -247,17 +247,27 @@ fn render_wave_lane(
         })
 }
 
-fn blend_traktor_rgb(l: f32, m: f32, h: f32) -> Hsla {
-    // Smooth frequency-weighted RGB blend (no discrete color snapping / flashing):
-    // Low/kick -> crimson-coral, Mid/synth -> electric cyan, High/hats -> crisp ice-white
-    let w_l = l * 1.15;
-    let w_m = m * 1.05;
-    let w_h = h * 0.90;
-    let total = (w_l + w_m + w_h).max(1e-4);
-    let r = ((w_l * 1.00 + w_m * 0.13 + w_h * 0.88) / total).clamp(0.0, 1.0);
-    let g = ((w_l * 0.24 + w_m * 0.83 + w_h * 0.92) / total).clamp(0.0, 1.0);
-    let b = ((w_l * 0.36 + w_m * 0.93 + w_h * 0.98) / total).clamp(0.0, 1.0);
-    Rgba { r, g, b, a: 1.0 }.into()
+fn build_symmetric_wave_path(
+    origin_x: f32,
+    center_y: f32,
+    width: f32,
+    half_heights: &[f32],
+) -> Option<Path<Pixels>> {
+    let n = half_heights.len();
+    if n < 2 {
+        return None;
+    }
+    let step_x = width / (n - 1) as f32;
+    let mut builder = PathBuilder::fill();
+    builder.move_to(point(px(origin_x), px(center_y - half_heights[0])));
+    for (i, &h) in half_heights.iter().enumerate().skip(1) {
+        builder.line_to(point(px(origin_x + i as f32 * step_x), px(center_y - h)));
+    }
+    for (i, &h) in half_heights.iter().enumerate().rev() {
+        builder.line_to(point(px(origin_x + i as f32 * step_x), px(center_y + h)));
+    }
+    builder.close();
+    builder.build().ok()
 }
 
 fn render_gpu_waveform_canvas(
@@ -265,7 +275,7 @@ fn render_gpu_waveform_canvas(
     wf: DeckWaveformWindow,
     needle_color: Hsla,
 ) -> impl IntoElement {
-    const WINDOW_SEC: f64 = 8.0;
+    const BASE_WINDOW_SEC: f64 = 8.0;
 
     canvas(
         move |_bounds, _window, _cx| (),
@@ -279,7 +289,7 @@ fn render_gpu_waveform_canvas(
             let origin_x = f32::from(bounds.origin.x);
             let origin_y = f32::from(bounds.origin.y);
             let center_y = origin_y + height * 0.56;
-            let max_half_h = (height * 0.38).max(4.0);
+            let max_half_h = (height * 0.39).max(4.0);
             let grid_color: Hsla = rgb(0xFFFFFF).into();
 
             // Subtle horizontal zero-crossing axis
@@ -292,7 +302,9 @@ fn render_gpu_waveform_canvas(
             ));
 
             let bins = wf.low.len().min(wf.mid.len()).min(wf.high.len());
-            if bins > 0 && live.duration_sec > 0.0 {
+            if bins >= 2 && live.duration_sec > 0.0 {
+                // Scale window by live tempo_ratio so synced decks have IDENTICAL beat spacing!
+                let window_sec = BASE_WINDOW_SEC * live.tempo_ratio.clamp(0.75, 1.35);
                 let beat_period = if live.bpm >= 40.0 {
                     60.0 / live.bpm
                 } else {
@@ -305,28 +317,25 @@ fn render_gpu_waveform_canvas(
                 } else {
                     0.0
                 };
-                let start_sec = center_sec - WINDOW_SEC * 0.5;
-                let col_w = width / bins as f32;
-                let draw_w = col_w + 0.5;
+                let start_sec = center_sec - window_sec * 0.5;
 
                 let bass_scale = live.eq_bass.clamp(0.10, 1.0);
                 let mid_scale = live.eq_mid.clamp(0.10, 1.0);
                 let high_scale = live.eq_treble.clamp(0.10, 1.0);
-                let core_color: Hsla = rgb(0xFF4D6D).into();
 
-                // 1. Beat & 4-beat bar gridlines (exact sub-pixel x, no bin-aliasing jitter)
+                // 1. Sub-pixel beat & 4-beat bar gridlines
                 if beat_period > 0.1 {
                     let first_beat =
                         ((start_sec - live.beat_offset_sec) / beat_period).ceil() as i64;
-                    let end_sec = start_sec + WINDOW_SEC;
+                    let end_sec = start_sec + window_sec;
                     let last_beat =
                         ((end_sec - live.beat_offset_sec) / beat_period).floor() as i64;
                     for b in first_beat.max(0)..=last_beat {
                         let t = live.beat_offset_sec + b as f64 * beat_period;
-                        let frac = ((t - start_sec) / WINDOW_SEC) as f32;
+                        let frac = ((t - start_sec) / window_sec) as f32;
                         if (0.0..=1.0).contains(&frac) {
                             let is_bar = b.rem_euclid(4) == 0;
-                            let alpha = if is_bar { 0.20 } else { 0.06 };
+                            let alpha = if is_bar { 0.26 } else { 0.08 };
                             window.paint_quad(fill(
                                 Bounds::new(
                                     point(px(origin_x + frac * width), px(origin_y)),
@@ -338,57 +347,67 @@ fn render_gpu_waveform_canvas(
                     }
                 }
 
-                // 2. Continuous 2-layer 3-band waveform silhouette
+                // 2. Build 3 smooth anti-aliased vector envelope layers (High/Air, Mid/Synth, Low/Kick)
+                let mut outer_h = Vec::with_capacity(bins);
+                let mut mid_h = Vec::with_capacity(bins);
+                let mut low_h = Vec::with_capacity(bins);
+
                 for i in 0..bins {
-                    let x = origin_x + i as f32 * col_w;
                     let l = wf.low[i] * bass_scale;
                     let m = wf.mid[i] * mid_scale;
                     let h = wf.high[i] * high_scale;
 
-                    // Punchy envelope curve so kicks stand out and breakdowns visibly thin out
-                    let raw_peak = (l * 0.52 + m * 0.34 + h * 0.24).clamp(0.0, 1.0);
-                    let shaped = raw_peak.powf(1.45);
-                    let half_h = (shaped * max_half_h).max(1.0);
+                    let total = (l * 0.52 + m * 0.34 + h * 0.26).clamp(0.0, 1.0);
+                    let outer = (total.powf(1.30) * max_half_h).max(0.8);
+                    let mid_body = ((m * 0.65 + h * 0.35).clamp(0.0, 1.0).powf(1.35)
+                        * max_half_h
+                        * 0.88)
+                        .min(outer);
+                    let kick_core = (l.powf(1.45) * max_half_h * 0.78).min(outer);
 
-                    let color = blend_traktor_rgb(l, m, h);
-                    let opacity = if live.is_playing == 0 {
-                        0.72
-                    } else if i < bins / 2 {
-                        0.40
-                    } else {
-                        0.92
-                    };
-
-                    // Outer full-spectrum body
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            point(px(x), px(center_y - half_h)),
-                            size(px(draw_w), px(half_h * 2.0)),
-                        ),
-                        color.opacity(opacity),
-                    ));
-
-                    // Inner warm low/kick core (makes kick drums & breakdowns immediately readable)
-                    let low_core = (l.powf(1.65) * max_half_h * 0.62).min(half_h);
-                    if low_core > 1.5 {
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(px(x), px(center_y - low_core)),
-                                size(px(draw_w), px(low_core * 2.0)),
-                            ),
-                            core_color.opacity(opacity * 0.65),
-                        ));
-                    }
+                    outer_h.push(outer);
+                    mid_h.push(mid_body);
+                    low_h.push(kick_core);
                 }
 
-                // 3. Cue marker for target drop / breakdown swap point if inside window
+                let active_alpha = if live.is_playing != 0 { 1.0 } else { 0.78 };
+
+                // Layer 1: Full-spectrum outer aura (crisp ice-violet / shimmer)
+                if let Some(path) = build_symmetric_wave_path(origin_x, center_y, width, &outer_h) {
+                    let c: Hsla = rgb(0x818CF8).into();
+                    window.paint_path(path, c.opacity(0.42 * active_alpha));
+                }
+                // Layer 2: Mid/synth body (electric cyan)
+                if let Some(path) = build_symmetric_wave_path(origin_x, center_y, width, &mid_h) {
+                    let c: Hsla = rgb(0x22D3EE).into();
+                    window.paint_path(path, c.opacity(0.68 * active_alpha));
+                }
+                // Layer 3: Punchy low/kick core (warm crimson-coral)
+                if let Some(path) = build_symmetric_wave_path(origin_x, center_y, width, &low_h) {
+                    let c: Hsla = rgb(0xFF3B5C).into();
+                    window.paint_path(path, c.opacity(0.86 * active_alpha));
+                }
+
+                // Dim the already-played left half cleanly with one translucent overlay
+                if live.is_playing != 0 {
+                    let mask: Hsla = rgb(0x0A0A09).into();
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(px(origin_x), px(origin_y)),
+                            size(px(width * 0.5), px(height)),
+                        ),
+                        mask.opacity(0.52),
+                    ));
+                }
+
+                // 3. Amber cue marker for target drop / breakdown swap point
                 let cue_sec = if live.is_playing != 0 {
                     live.outro_phrase_sec
                 } else {
                     live.drop_in_sec
                 };
                 if cue_sec > 0.5 {
-                    let frac = ((cue_sec - start_sec) / WINDOW_SEC) as f32;
+                    let frac = ((cue_sec - start_sec) / window_sec) as f32;
                     if (0.0..=1.0).contains(&frac) {
                         let cue_color: Hsla = rgb(0xFBBF24).into();
                         window.paint_quad(fill(
@@ -396,7 +415,7 @@ fn render_gpu_waveform_canvas(
                                 point(px(origin_x + frac * width - 1.0), px(origin_y)),
                                 size(px(2.0), px(height)),
                             ),
-                            cue_color.opacity(0.85),
+                            cue_color.opacity(0.88),
                         ));
                     }
                 }
