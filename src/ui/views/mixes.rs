@@ -247,12 +247,25 @@ fn render_wave_lane(
         })
 }
 
+fn blend_traktor_rgb(l: f32, m: f32, h: f32) -> Hsla {
+    // Smooth frequency-weighted RGB blend (no discrete color snapping / flashing):
+    // Low/kick -> crimson-coral, Mid/synth -> electric cyan, High/hats -> crisp ice-white
+    let w_l = l * 1.15;
+    let w_m = m * 1.05;
+    let w_h = h * 0.90;
+    let total = (w_l + w_m + w_h).max(1e-4);
+    let r = ((w_l * 1.00 + w_m * 0.13 + w_h * 0.88) / total).clamp(0.0, 1.0);
+    let g = ((w_l * 0.24 + w_m * 0.83 + w_h * 0.92) / total).clamp(0.0, 1.0);
+    let b = ((w_l * 0.36 + w_m * 0.93 + w_h * 0.98) / total).clamp(0.0, 1.0);
+    Rgba { r, g, b, a: 1.0 }.into()
+}
+
 fn render_gpu_waveform_canvas(
     live: DeckLiveStateC,
     wf: DeckWaveformWindow,
     needle_color: Hsla,
 ) -> impl IntoElement {
-    const WINDOW_SEC: f64 = 12.0;
+    const WINDOW_SEC: f64 = 8.0;
 
     canvas(
         move |_bounds, _window, _cx| (),
@@ -267,6 +280,16 @@ fn render_gpu_waveform_canvas(
             let origin_y = f32::from(bounds.origin.y);
             let center_y = origin_y + height * 0.56;
             let max_half_h = (height * 0.38).max(4.0);
+            let grid_color: Hsla = rgb(0xFFFFFF).into();
+
+            // Subtle horizontal zero-crossing axis
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(origin_x), px(center_y - 0.5)),
+                    size(px(width), px(1.0)),
+                ),
+                grid_color.opacity(0.08),
+            ));
 
             let bins = wf.low.len().min(wf.mid.len()).min(wf.high.len());
             if bins > 0 && live.duration_sec > 0.0 {
@@ -283,66 +306,99 @@ fn render_gpu_waveform_canvas(
                     0.0
                 };
                 let start_sec = center_sec - WINDOW_SEC * 0.5;
-                let step_sec = WINDOW_SEC / bins as f64;
                 let col_w = width / bins as f32;
-                let bar_w = (col_w - 1.0).max(1.5);
+                let draw_w = col_w + 0.5;
 
-                let bass_scale = live.eq_bass.clamp(0.12, 1.0);
-                let mid_scale = live.eq_mid.clamp(0.12, 1.0);
-                let high_scale = live.eq_treble.clamp(0.12, 1.0);
-                let grid_color: Hsla = rgb(0xFFFFFF).into();
+                let bass_scale = live.eq_bass.clamp(0.10, 1.0);
+                let mid_scale = live.eq_mid.clamp(0.10, 1.0);
+                let high_scale = live.eq_treble.clamp(0.10, 1.0);
+                let core_color: Hsla = rgb(0xFF4D6D).into();
 
-                for i in 0..bins {
-                    let x = origin_x + i as f32 * col_w;
-                    let t0 = start_sec + i as f64 * step_sec;
-                    let t1 = t0 + step_sec;
-
-                    // Subtle beatgrid ticks
-                    if t0 >= 0.0 {
-                        let b0 = ((t0 - live.beat_offset_sec) / beat_period).floor() as i64;
-                        let b1 = ((t1 - live.beat_offset_sec) / beat_period).floor() as i64;
-                        if b1 > b0 {
-                            let is_bar = b1.rem_euclid(4) == 0;
-                            let alpha = if is_bar { 0.22 } else { 0.07 };
+                // 1. Beat & 4-beat bar gridlines (exact sub-pixel x, no bin-aliasing jitter)
+                if beat_period > 0.1 {
+                    let first_beat =
+                        ((start_sec - live.beat_offset_sec) / beat_period).ceil() as i64;
+                    let end_sec = start_sec + WINDOW_SEC;
+                    let last_beat =
+                        ((end_sec - live.beat_offset_sec) / beat_period).floor() as i64;
+                    for b in first_beat.max(0)..=last_beat {
+                        let t = live.beat_offset_sec + b as f64 * beat_period;
+                        let frac = ((t - start_sec) / WINDOW_SEC) as f32;
+                        if (0.0..=1.0).contains(&frac) {
+                            let is_bar = b.rem_euclid(4) == 0;
+                            let alpha = if is_bar { 0.20 } else { 0.06 };
                             window.paint_quad(fill(
                                 Bounds::new(
-                                    point(px(x), px(origin_y)),
+                                    point(px(origin_x + frac * width), px(origin_y)),
                                     size(px(1.0), px(height)),
                                 ),
                                 grid_color.opacity(alpha),
                             ));
                         }
                     }
+                }
 
-                    // 3-band RGB waveform amplitude & color (Traktor-style)
+                // 2. Continuous 2-layer 3-band waveform silhouette
+                for i in 0..bins {
+                    let x = origin_x + i as f32 * col_w;
                     let l = wf.low[i] * bass_scale;
                     let m = wf.mid[i] * mid_scale;
                     let h = wf.high[i] * high_scale;
-                    let amp = (l * 0.55 + m * 0.35 + h * 0.25).clamp(0.03, 1.0);
-                    let half_h = (amp * max_half_h).max(1.5);
 
-                    let base_color: Hsla = if l >= m && l >= h {
-                        rgb(0xFF4D6D).into()
-                    } else if m >= h {
-                        rgb(0x38BDF8).into()
-                    } else {
-                        rgb(0xC4B5FD).into()
-                    };
+                    // Punchy envelope curve so kicks stand out and breakdowns visibly thin out
+                    let raw_peak = (l * 0.52 + m * 0.34 + h * 0.24).clamp(0.0, 1.0);
+                    let shaped = raw_peak.powf(1.45);
+                    let half_h = (shaped * max_half_h).max(1.0);
+
+                    let color = blend_traktor_rgb(l, m, h);
                     let opacity = if live.is_playing == 0 {
-                        0.68
+                        0.72
                     } else if i < bins / 2 {
-                        0.42
+                        0.40
                     } else {
                         0.92
                     };
 
+                    // Outer full-spectrum body
                     window.paint_quad(fill(
                         Bounds::new(
                             point(px(x), px(center_y - half_h)),
-                            size(px(bar_w), px(half_h * 2.0)),
+                            size(px(draw_w), px(half_h * 2.0)),
                         ),
-                        base_color.opacity(opacity),
+                        color.opacity(opacity),
                     ));
+
+                    // Inner warm low/kick core (makes kick drums & breakdowns immediately readable)
+                    let low_core = (l.powf(1.65) * max_half_h * 0.62).min(half_h);
+                    if low_core > 1.5 {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(px(x), px(center_y - low_core)),
+                                size(px(draw_w), px(low_core * 2.0)),
+                            ),
+                            core_color.opacity(opacity * 0.65),
+                        ));
+                    }
+                }
+
+                // 3. Cue marker for target drop / breakdown swap point if inside window
+                let cue_sec = if live.is_playing != 0 {
+                    live.outro_phrase_sec
+                } else {
+                    live.drop_in_sec
+                };
+                if cue_sec > 0.5 {
+                    let frac = ((cue_sec - start_sec) / WINDOW_SEC) as f32;
+                    if (0.0..=1.0).contains(&frac) {
+                        let cue_color: Hsla = rgb(0xFBBF24).into();
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(px(origin_x + frac * width - 1.0), px(origin_y)),
+                                size(px(2.0), px(height)),
+                            ),
+                            cue_color.opacity(0.85),
+                        ));
+                    }
                 }
             }
 

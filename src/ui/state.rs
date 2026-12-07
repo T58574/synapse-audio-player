@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+const TICK_MIX_WAVES: Duration = Duration::from_millis(16);
 const TICK_PLAYING: Duration = Duration::from_millis(33);
 const TICK_IDLE: Duration = Duration::from_millis(250);
 pub const SPECTRUM_BANDS: usize = 64;
@@ -210,12 +211,18 @@ impl AppState {
 
     fn spawn_ticker(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| loop {
-            let playing = this
-                .read_with(cx, |state: &Self, _| state.player.is_playing)
-                .unwrap_or(false);
-            cx.background_executor()
-                .timer(if playing { TICK_PLAYING } else { TICK_IDLE })
-                .await;
+            let delay = this
+                .read_with(cx, |state: &Self, _| {
+                    if !state.player.is_playing {
+                        TICK_IDLE
+                    } else if state.view == View::Mixes && state.show_mix_waves {
+                        TICK_MIX_WAVES
+                    } else {
+                        TICK_PLAYING
+                    }
+                })
+                .unwrap_or(TICK_IDLE);
+            cx.background_executor().timer(delay).await;
             let ok = this.update(cx, |state, cx| {
                 if state.tick() {
                     cx.notify();
@@ -272,8 +279,8 @@ impl AppState {
                         self.deck_waveforms[d] = self.audio.get_deck_waveform_window(
                             d,
                             center,
-                            12.0,
-                            128,
+                            8.0,
+                            320,
                         );
                     }
                 }
@@ -304,9 +311,9 @@ impl AppState {
                 let mix_dur = (auto_bars as f64 * 4.0 * beat_sec).clamp(6.0, 40.0);
                 let half_mix_dur = mix_dur * 0.5;
                 let outro_phrase = active_live.outro_phrase_sec;
-                if outro_phrase > duration * 0.45 && outro_phrase < duration - 2.0 {
-                    // Align transition midpoint (bass-swap / drop) with the outro phrase boundary
-                    (outro_phrase - half_mix_dur).max(duration * 0.40)
+                if outro_phrase > duration * 0.25 && outro_phrase < duration - 2.0 {
+                    // Align transition midpoint (bass-swap / incoming Drop 1) with Drop 2 after breakdown
+                    (outro_phrase - half_mix_dur).max(duration * 0.18)
                 } else {
                     let mix_out = self
                         .player
