@@ -205,6 +205,10 @@ impl LibraryDb {
                 value TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS excluded_tracks (
+                file_path TEXT PRIMARY KEY
+            );
+
             CREATE INDEX IF NOT EXISTS idx_playlist_tracks_order 
                 ON playlist_tracks(playlist_id, sort_order);",
         )?;
@@ -465,7 +469,44 @@ impl LibraryDb {
             params![path],
         )?;
         conn.execute("DELETE FROM tracks WHERE file_path = ?1", params![path])?;
+        conn.execute(
+            "INSERT OR IGNORE INTO excluded_tracks (file_path) VALUES (?1)",
+            params![path],
+        )?;
         Ok(())
+    }
+
+    pub fn delete_tracks(&self, paths: &[String]) -> rusqlite::Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut del_pl =
+                tx.prepare("DELETE FROM playlist_tracks WHERE track_path = ?1")?;
+            let mut del_track = tx.prepare("DELETE FROM tracks WHERE file_path = ?1")?;
+            let mut add_excluded =
+                tx.prepare("INSERT OR IGNORE INTO excluded_tracks (file_path) VALUES (?1)")?;
+            for path in paths {
+                del_pl.execute(params![path])?;
+                del_track.execute(params![path])?;
+                add_excluded.execute(params![path])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_excluded_paths(&self) -> rusqlite::Result<std::collections::HashSet<String>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT file_path FROM excluded_tracks")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut set = std::collections::HashSet::new();
+        for path in rows {
+            set.insert(path?);
+        }
+        Ok(set)
     }
 
     pub fn get_playlists(&self) -> rusqlite::Result<Vec<PlaylistRecord>> {
@@ -647,6 +688,39 @@ mod tests {
             .expect("get track")
             .is_none());
         assert!(db.get_all_tracks().expect("get all").is_empty());
+        assert!(db
+            .get_excluded_paths()
+            .expect("excluded")
+            .contains("/music/cyber.mp3"));
+    }
+
+    #[test]
+    fn test_batch_delete_tracks() {
+        let db = LibraryDb::in_memory().expect("in-memory db");
+        let t1 = make_test_track("/music/a.mp3", "A");
+        let t2 = make_test_track("/music/b.mp3", "B");
+        let t3 = make_test_track("/music/c.mp3", "C");
+        db.upsert_track(&t1).unwrap();
+        db.upsert_track(&t2).unwrap();
+        db.upsert_track(&t3).unwrap();
+        db.create_playlist("Set").unwrap();
+        db.add_track_to_playlist("Set", "/music/a.mp3").unwrap();
+        db.add_track_to_playlist("Set", "/music/c.mp3").unwrap();
+
+        db.delete_tracks(&["/music/a.mp3".to_string(), "/music/b.mp3".to_string()])
+            .expect("batch delete");
+
+        let remaining = db.get_all_tracks().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].file_path, "/music/c.mp3");
+
+        let playlists = db.get_playlists().unwrap();
+        assert_eq!(playlists[0].track_paths, vec!["/music/c.mp3"]);
+
+        let excluded = db.get_excluded_paths().unwrap();
+        assert!(excluded.contains("/music/a.mp3"));
+        assert!(excluded.contains("/music/b.mp3"));
+        assert!(!excluded.contains("/music/c.mp3"));
     }
 
     #[test]

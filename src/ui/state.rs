@@ -17,6 +17,7 @@ use crate::diagnostics;
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,6 +29,12 @@ const TICK_IDLE: Duration = Duration::from_millis(250);
 pub const SPECTRUM_BANDS: usize = 64;
 
 pub use super::model::{Playback, UiMsg, View};
+
+#[derive(Clone)]
+pub enum TrackClickScope {
+    Filtered,
+    Artist(String),
+}
 
 pub struct AppState {
     pub rt: tokio::runtime::Runtime,
@@ -54,7 +61,8 @@ pub struct AppState {
 
     pub view: View,
     pub selected_artist: Option<String>,
-    pub show_search: bool,
+    pub selected_tracks: HashSet<String>,
+    pub selection_anchor: Option<String>,
     pub gradient_index: usize,
     pub show_equalizer: bool,
     pub show_queue: bool,
@@ -172,7 +180,8 @@ impl AppState {
             search_input,
             view: View::Library,
             selected_artist: None,
-            show_search: false,
+            selected_tracks: HashSet::new(),
+            selection_anchor: None,
             gradient_index: super::theme::random_gradient_index(None),
             show_equalizer: false,
             show_queue: false,
@@ -563,6 +572,7 @@ impl AppState {
     pub fn remove_track_from_playlist(&mut self, playlist_name: &str, track_path: &str) -> bool {
         match self.library.remove_track_from_playlist(playlist_name, track_path) {
             Ok(_) => {
+                self.selected_tracks.remove(track_path);
                 self.refresh_playlists();
                 self.refresh_filter();
                 self.status = format!("Removed track from {playlist_name}");
@@ -575,6 +585,211 @@ impl AppState {
                 false
             }
         }
+    }
+
+    pub fn remove_tracks_from_playlist(&mut self, playlist_name: &str, paths: &[String]) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut removed = 0usize;
+        for path in paths {
+            if self
+                .library
+                .remove_track_from_playlist(playlist_name, path)
+                .is_ok()
+            {
+                self.selected_tracks.remove(path);
+                removed += 1;
+            }
+        }
+        if self
+            .selection_anchor
+            .as_ref()
+            .map(|a| paths.iter().any(|p| p == a))
+            .unwrap_or(false)
+        {
+            self.selection_anchor = None;
+        }
+        self.refresh_playlists();
+        self.refresh_filter();
+        self.status = format!("Удалено из плейлиста «{playlist_name}»: {removed}");
+        diagnostics::line(&format!(
+            "removed {removed} tracks from playlist {playlist_name}"
+        ));
+    }
+
+    pub fn delete_tracks(&mut self, paths: &[String]) {
+        if paths.is_empty() {
+            return;
+        }
+        let path_set: HashSet<&str> = paths.iter().map(String::as_str).collect();
+        if let Err(err) = self.library.delete_tracks(paths) {
+            self.status = format!("Ошибка удаления: {err}");
+            diagnostics::line(&format!("delete_tracks failed: {err}"));
+            return;
+        }
+
+        // Remove from queue, history, and selection
+        self.player
+            .queue
+            .retain(|t| !path_set.contains(t.file_path.as_str()));
+        self.player
+            .history
+            .retain(|t| !path_set.contains(t.file_path.as_str()));
+        self.selected_tracks
+            .retain(|p| !path_set.contains(p.as_str()));
+        if self
+            .selection_anchor
+            .as_deref()
+            .map(|a| path_set.contains(a))
+            .unwrap_or(false)
+        {
+            self.selection_anchor = None;
+        }
+
+        // Clear matching preloaded / deck tracks
+        for slot in 0..2 {
+            let clear_pre = self.player.preloaded_path[slot]
+                .as_deref()
+                .map(|p| path_set.contains(p))
+                .unwrap_or(false);
+            if clear_pre {
+                self.player.preloaded_path[slot] = None;
+            }
+            let clear_deck = self.player.deck_tracks[slot]
+                .as_ref()
+                .map(|t| path_set.contains(t.file_path.as_str()))
+                .unwrap_or(false);
+            if clear_deck {
+                self.player.deck_tracks[slot] = None;
+                self.deck_live[slot] = DeckLiveStateC::default();
+                self.deck_waveforms[slot] = DeckWaveformWindow::default();
+            }
+        }
+        if self
+            .preload_inflight
+            .as_ref()
+            .map(|(_, p)| path_set.contains(p.as_str()))
+            .unwrap_or(false)
+        {
+            self.preload_inflight = None;
+        }
+
+        // Stop playback if the currently playing track was removed
+        let playing_removed = self
+            .playing_path
+            .as_deref()
+            .map(|p| path_set.contains(p))
+            .unwrap_or(false);
+        if playing_removed {
+            self.audio.pause(0);
+            self.audio.pause(1);
+            self.player.is_playing = false;
+            self.player.current_track = None;
+            self.playing_path = None;
+            self.playback = Playback::default();
+        }
+
+        self.tracks
+            .retain(|t| !path_set.contains(t.file_path.as_str()));
+        self.playlists = self.library.get_playlists().unwrap_or_default();
+        self.artists = artists::build_artist_cards(&self.tracks);
+        self.style_cards = build_style_cards(&self.tracks);
+        self.refresh_filter();
+
+        let count = paths.len();
+        self.status = format!("Удалено из библиотеки: {count}");
+        diagnostics::line(&format!("deleted {count} tracks from library"));
+    }
+
+    pub fn delete_selected_tracks(&mut self) {
+        if self.selected_tracks.is_empty() {
+            return;
+        }
+        let paths: Vec<String> = self.selected_tracks.iter().cloned().collect();
+        if self.view == View::Library {
+            if let Some(playlist_name) = self.selected_playlist.clone() {
+                self.remove_tracks_from_playlist(&playlist_name, &paths);
+                return;
+            }
+        }
+        self.delete_tracks(&paths);
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected_tracks.clear();
+        self.selection_anchor = None;
+    }
+
+    pub fn handle_track_click(
+        &mut self,
+        path: &str,
+        scope: TrackClickScope,
+        shift: bool,
+        secondary: bool,
+    ) {
+        if shift {
+            let ordered: Vec<String> = match scope {
+                TrackClickScope::Filtered => self
+                    .filtered
+                    .iter()
+                    .map(|&i| self.tracks[i].file_path.clone())
+                    .collect(),
+                TrackClickScope::Artist(artist_name) => self
+                    .tracks
+                    .iter()
+                    .filter(|t| {
+                        artists::split_artists(&t.artist)
+                            .iter()
+                            .any(|a| a.eq_ignore_ascii_case(&artist_name))
+                    })
+                    .map(|t| t.file_path.clone())
+                    .collect(),
+            };
+
+            let target_pos = ordered.iter().position(|p| p == path);
+            let anchor_path = self
+                .selection_anchor
+                .as_deref()
+                .or(self.playing_path.as_deref());
+            let anchor_pos = anchor_path.and_then(|a| ordered.iter().position(|p| p == a));
+
+            match (anchor_pos, target_pos) {
+                (Some(a), Some(b)) => {
+                    let (start, end) = if a <= b { (a, b) } else { (b, a) };
+                    if !secondary {
+                        self.selected_tracks.clear();
+                    }
+                    for item in &ordered[start..=end] {
+                        self.selected_tracks.insert(item.clone());
+                    }
+                    if self.selection_anchor.is_none() {
+                        self.selection_anchor = Some(ordered[a].clone());
+                    }
+                }
+                (_, Some(_)) => {
+                    self.selected_tracks.clear();
+                    self.selected_tracks.insert(path.to_string());
+                    self.selection_anchor = Some(path.to_string());
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if secondary {
+            if self.selected_tracks.contains(path) {
+                self.selected_tracks.remove(path);
+            } else {
+                self.selected_tracks.insert(path.to_string());
+            }
+            self.selection_anchor = Some(path.to_string());
+            return;
+        }
+
+        self.selected_tracks.clear();
+        self.selection_anchor = Some(path.to_string());
+        self.play_path(path);
     }
 
     pub fn set_search(&mut self, query: String) {
@@ -643,6 +858,7 @@ impl AppState {
 
     pub fn select_playlist(&mut self, name: Option<String>) {
         self.selected_playlist = name;
+        self.clear_selection();
         self.refresh_filter();
     }
 
@@ -1115,12 +1331,16 @@ impl AppState {
     }
 
     pub fn set_view(&mut self, view: View) {
+        if self.view != view {
+            self.clear_selection();
+        }
         self.view = view;
     }
 
     pub fn open_tracks(&mut self) {
         self.selected_playlist = None;
         self.selected_artist = None;
+        self.clear_selection();
         self.shuffle = false;
         self.view = View::Library;
         self.refresh_filter();
@@ -1129,6 +1349,7 @@ impl AppState {
     pub fn open_wave(&mut self) {
         self.selected_playlist = None;
         self.selected_artist = None;
+        self.clear_selection();
         self.shuffle = true;
         self.view = View::Wave;
         self.refresh_filter();
@@ -1141,6 +1362,7 @@ impl AppState {
 
     pub fn open_artist(&mut self, name: String) {
         self.selected_artist = Some(name);
+        self.clear_selection();
         self.view = View::ArtistDetail;
     }
 
@@ -1168,13 +1390,6 @@ impl AppState {
         } else {
             let track = self.tracks[matching[0]].clone();
             self.start_track(track);
-        }
-    }
-
-    pub fn toggle_search(&mut self) {
-        self.show_search = !self.show_search;
-        if !self.show_search && !self.search.is_empty() {
-            self.set_search(String::new());
         }
     }
 

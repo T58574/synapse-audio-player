@@ -3,13 +3,13 @@
 use super::RootView;
 use crate::library::TrackRecord;
 use crate::ui::artists::split_artists;
-use crate::ui::state::{AppState, View};
+use crate::ui::state::{AppState, TrackClickScope, View};
 use crate::ui::theme;
 
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::component::v_virtual_list;
-use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::rc::Rc;
@@ -18,7 +18,6 @@ pub fn sidebar(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement 
     let app = root.app.clone();
     let state = app.read(cx);
     let view = state.view;
-    let show_search = state.show_search;
     let selected = state.selected_playlist.clone();
     let playlists = state.playlists.clone();
 
@@ -36,7 +35,7 @@ pub fn sidebar(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement 
         .child(nav_item(
             "nav-tracks",
             "Треки",
-            view == View::Library && selected.is_none() && !show_search,
+            view == View::Library && selected.is_none(),
             text,
             dim,
             hover,
@@ -44,36 +43,9 @@ pub fn sidebar(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement 
                 let app = app.clone();
                 move |_, cx| {
                     app.update(cx, |state, cx| {
-                        state.show_search = false;
                         state.open_tracks();
                         cx.notify();
                     });
-                }
-            },
-        ))
-        .child(nav_item(
-            "nav-search",
-            "Поиск",
-            show_search,
-            text,
-            dim,
-            hover,
-            {
-                let app = app.clone();
-                move |window, cx| {
-                    let search_input = app.read(cx).search_input.clone();
-                    app.update(cx, |state, cx| {
-                        state.toggle_search();
-                        if state.show_search && (state.view == View::Settings || state.view == View::ArtistDetail) {
-                            state.set_view(View::Library);
-                        }
-                        cx.notify();
-                    });
-                    if app.read(cx).show_search {
-                        search_input.update(cx, |input, cx| {
-                            input.focus(window, cx);
-                        });
-                    }
                 }
             },
         ))
@@ -88,7 +60,6 @@ pub fn sidebar(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement 
                 let app = app.clone();
                 move |_, cx| {
                     app.update(cx, |state, cx| {
-                        state.show_search = false;
                         state.open_wave();
                         cx.notify();
                     });
@@ -106,7 +77,6 @@ pub fn sidebar(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement 
                 let app = app.clone();
                 move |_, cx| {
                     app.update(cx, |state, cx| {
-                        state.show_search = false;
                         state.selected_playlist = None;
                         state.set_view(View::Mixes);
                         cx.notify();
@@ -125,7 +95,6 @@ pub fn sidebar(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement 
                 let app = app.clone();
                 move |_, cx| {
                     app.update(cx, |state, cx| {
-                        state.show_search = false;
                         state.selected_playlist = None;
                         state.set_view(View::Artists);
                         cx.notify();
@@ -189,15 +158,16 @@ pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
     let app = root.app.clone();
     let state = app.read(cx);
 
-    let show_search = state.show_search || !state.search.is_empty();
     let summary = state.summary().to_string();
     let selected = state.selected_playlist.clone();
+    let selected_count = state.selected_tracks.len();
     let is_wave = state.view == View::Wave;
     let dim = theme::c(theme::C_TEXT_DIM);
     let border = theme::c(theme::C_BORDER);
     let bg = theme::c(theme::C_BG);
     let hover = theme::c(theme::C_SURFACE_HI);
     let playing_path = state.playing_path.clone();
+    let playlist_for_rows = if is_wave { None } else { selected.clone() };
     let item_sizes = Rc::new(vec![size(px(0.), px(38.)); state.filtered.len()]);
 
     let heading = if is_wave {
@@ -209,41 +179,49 @@ pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
     v_flex()
         .size_full()
         .bg(bg)
-        .when(show_search || is_wave || selected.is_some() || !state.status.is_empty(), |this| {
-            this.child(
-                v_flex()
-                    .px_5()
-                    .pb_3()
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_4()
-                            .child(
-                                h_flex()
-                                    .gap_3()
-                                    .items_baseline()
-                                    .child(
-                                        div()
-                                            .text_size(px(18.))
-                                            .font_bold()
-                                            .text_color(theme::c(theme::C_TEXT))
-                                            .child(heading),
-                                    )
-                                    .child(div().text_xs().text_color(dim).child(summary)),
-                            )
-                            .when(show_search, |this| {
-                                this.child(Input::new(&state.search_input).w(px(300.)))
-                            }),
-                    )
-                    .when(!state.status.is_empty(), |this| {
-                        this.child(div().text_xs().text_color(dim).child(state.status.clone()))
-                    }),
-            )
-        })
+        .child(
+            v_flex()
+                .px_5()
+                .pb_3()
+                .gap_2()
+                .border_b_1()
+                .border_color(border)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_4()
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .items_baseline()
+                                .child(
+                                    div()
+                                        .text_size(px(18.))
+                                        .font_bold()
+                                        .text_color(theme::c(theme::C_TEXT))
+                                        .child(heading),
+                                )
+                                .child(div().text_xs().text_color(dim).child(summary)),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .items_center()
+                                .when(selected_count > 0, |this| {
+                                    this.child(selection_bar(
+                                        app.clone(),
+                                        selected_count,
+                                        !is_wave && selected.is_some(),
+                                    ))
+                                })
+                                .child(Input::new(&state.search_input).w(px(240.))),
+                        ),
+                )
+                .when(!state.status.is_empty(), |this| {
+                    this.child(div().text_xs().text_color(dim).child(state.status.clone()))
+                }),
+        )
         .child(table_header(dim, border))
         .child(
             v_flex()
@@ -278,11 +256,16 @@ pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
                                             return div().into_any_element();
                                         };
                                         let track = &state.tracks[track_index];
+                                        let is_selected =
+                                            state.selected_tracks.contains(&track.file_path);
                                         render_track_row(
                                             index,
                                             track,
                                             playing_path.as_deref(),
                                             state.playback.playing,
+                                            is_selected,
+                                            TrackClickScope::Filtered,
+                                            playlist_for_rows.clone(),
                                             root.app.clone(),
                                             bg,
                                             hover,
@@ -296,6 +279,72 @@ pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
                     )
                     .child(Scrollbar::vertical(&root.track_scroll_handle).viewport_from_layout())
                 }),
+        )
+}
+
+pub fn selection_bar(
+    app: Entity<AppState>,
+    selected_count: usize,
+    in_playlist: bool,
+) -> impl IntoElement {
+    let text = theme::c(theme::C_TEXT);
+    let dim = theme::c(theme::C_TEXT_DIM);
+    let surface = theme::c(theme::C_SURFACE_HI);
+    let danger: Hsla = rgb(0xEF4444).into();
+    let app_del = app.clone();
+    let app_clear = app;
+
+    h_flex()
+        .gap_2()
+        .px_2p5()
+        .py_1()
+        .rounded_lg()
+        .bg(surface)
+        .items_center()
+        .text_xs()
+        .child(
+            div()
+                .text_color(text)
+                .font_medium()
+                .child(format!("Выбрано: {selected_count}")),
+        )
+        .child(
+            div()
+                .id("selection-delete")
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .cursor_pointer()
+                .text_color(danger)
+                .hover(move |s| s.bg(danger.opacity(0.16)))
+                .on_click(move |_, _, cx| {
+                    app_del.update(cx, |state, cx| {
+                        state.delete_selected_tracks();
+                        cx.notify();
+                    });
+                })
+                .child(if in_playlist {
+                    "Убрать"
+                } else {
+                    "Удалить"
+                }),
+        )
+        .child(
+            div()
+                .id("selection-clear")
+                .px_1p5()
+                .py_0p5()
+                .rounded_md()
+                .cursor_pointer()
+                .text_color(dim)
+                .hover(move |s| s.text_color(text))
+                .on_click(move |_, _, cx| {
+                    app_clear.update(cx, |state, cx| {
+                        state.clear_selection();
+                        cx.notify();
+                    });
+                })
+                .child("×"),
         )
 }
 
@@ -314,6 +363,7 @@ pub fn table_header(dim: Hsla, border: Hsla) -> impl IntoElement {
         .child(div().w(px(52.)).text_right().child("BPM"))
         .child(div().w(px(48.)).text_right().child("Тон"))
         .child(div().w(px(56.)).text_right().child("Время"))
+        .child(div().w(px(32.)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -322,6 +372,9 @@ pub fn render_track_row(
     track: &TrackRecord,
     playing_path: Option<&str>,
     is_playing: bool,
+    is_selected: bool,
+    scope: TrackClickScope,
+    playlist_name: Option<String>,
     app: Entity<AppState>,
     bg: Hsla,
     hover: Hsla,
@@ -330,9 +383,20 @@ pub fn render_track_row(
     let is_current = playing_path == Some(track.file_path.as_str());
     let is_playing_this = is_current && is_playing;
     let path = track.file_path.clone();
+    let delete_path = track.file_path.clone();
     let text = theme::c(theme::C_TEXT);
     let muted = theme::c(theme::C_TEXT_DIM);
+    let danger: Hsla = rgb(0xEF4444).into();
+    let selected_bg = text.opacity(0.10);
+    let row_bg = if is_selected {
+        selected_bg
+    } else if is_current {
+        hover
+    } else {
+        bg
+    };
     let artists = split_artists(&track.artist);
+    let app_del = app.clone();
 
     h_flex()
         .id(format!("track-{index}"))
@@ -342,16 +406,31 @@ pub fn render_track_row(
         .gap_3()
         .items_center()
         .text_sm()
-        .bg(if is_current { hover } else { bg })
+        .bg(row_bg)
         .border_b_1()
-        .border_color(border.opacity(0.45))
+        .border_color(if is_selected {
+            text.opacity(0.22)
+        } else {
+            border.opacity(0.45)
+        })
         .cursor_pointer()
-        .hover(move |style| style.bg(hover))
+        .hover(move |style| {
+            style.bg(if is_selected {
+                text.opacity(0.14)
+            } else {
+                hover
+            })
+        })
         .on_click({
             let app = app.clone();
-            move |_, _, cx| {
+            move |event, _, cx| {
+                let mods = event.modifiers();
+                let shift = mods.shift;
+                let secondary = mods.secondary(cx);
+                let scope = scope.clone();
+                let path = path.clone();
                 app.update(cx, |state, cx| {
-                    state.play_path(&path);
+                    state.handle_track_click(&path, scope, shift, secondary);
                     cx.notify();
                 });
             }
@@ -361,7 +440,11 @@ pub fn render_track_row(
                 .w(px(32.))
                 .font_family(theme::FONT_MONO)
                 .text_xs()
-                .text_color(if is_current { text } else { muted })
+                .text_color(if is_current || is_selected {
+                    text
+                } else {
+                    muted
+                })
                 .child(if is_current {
                     if is_playing_this {
                         "▶".to_string()
@@ -445,6 +528,42 @@ pub fn render_track_row(
                 .text_xs()
                 .text_color(muted)
                 .child(crate::ui::format::format_duration(track.duration_sec)),
+        )
+        .child(
+            div()
+                .w(px(32.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .id(format!("row-del-{index}"))
+                        .w(px(26.))
+                        .h(px(26.))
+                        .rounded_md()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_color(muted.opacity(0.65))
+                        .hover(move |s| s.bg(danger.opacity(0.16)).text_color(danger))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            let path = delete_path.clone();
+                            let pl = playlist_name.clone();
+                            app_del.update(cx, |state, cx| {
+                                if let Some(name) = pl {
+                                    state.remove_track_from_playlist(&name, &path);
+                                } else {
+                                    state.delete_tracks(&[path]);
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            Icon::new(gpui_kit::assets::IconName::Trash).size(px(14.)),
+                        ),
+                ),
         )
         .into_any_element()
 }

@@ -55,6 +55,14 @@ impl LibraryManager {
         self.db.delete_track(path)
     }
 
+    pub fn delete_tracks(&self, paths: &[String]) -> rusqlite::Result<()> {
+        self.db.delete_tracks(paths)
+    }
+
+    pub fn get_excluded_paths(&self) -> rusqlite::Result<std::collections::HashSet<String>> {
+        self.db.get_excluded_paths()
+    }
+
     pub fn get_playlists(&self) -> rusqlite::Result<Vec<PlaylistRecord>> {
         self.db.get_playlists()
     }

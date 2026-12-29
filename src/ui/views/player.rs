@@ -60,114 +60,107 @@ pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
         .min_h(px(280.))
         .rounded_2xl()
         .p_5()
-        .justify_between()
+        .gap_3()
         .bg(linear_gradient(
             preset.angle,
             linear_color_stop(theme::c(preset.from), 0.0),
             linear_color_stop(theme::c(preset.to), 1.0),
         ))
         .text_color(fg)
-        // Top: cover + title/artist + BPM
+        // Top: compact title/artist + BPM
         .child(
-            h_flex()
+            v_flex()
                 .w_full()
-                .gap_3()
-                .items_start()
+                .gap_0p5()
                 .child(
-                    div()
-                        .w(px(64.))
-                        .h(px(64.))
-                        .flex_shrink_0()
-                        .rounded_lg()
-                        .bg(cover_bg)
-                        .overflow_hidden()
-                        .when_some(cover, |this, cover| {
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_baseline()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(15.))
+                                .font_bold()
+                                .line_height(px(20.))
+                                .truncate()
+                                .text_color(fg)
+                                .child(title),
+                        )
+                        .when(!bpm_text.is_empty(), |this| {
                             this.child(
-                                img(ImageSource::Image(cover))
-                                    .w(px(64.))
-                                    .h(px(64.))
-                                    .rounded_lg(),
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(fg_dim)
+                                    .child(bpm_text),
                             )
-                        })
-                        .when(state.playback.cover.is_none(), |this| {
-                            this.flex()
-                                .items_center()
-                                .justify_center()
-                                .text_lg()
-                                .text_color(fg_dim)
-                                .child("♪")
                         }),
                 )
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .justify_between()
-                                .items_start()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(20.))
-                                        .font_bold()
-                                        .line_height(px(24.))
-                                        .truncate()
-                                        .text_color(fg)
-                                        .child(title),
-                                )
-                                .when(!bpm_text.is_empty(), |this| {
-                                    this.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_xs()
-                                            .font_medium()
-                                            .text_color(fg_dim)
-                                            .child(bpm_text),
-                                    )
-                                }),
-                        )
-                        .child(if artists.is_empty() {
+                .child(if artists.is_empty() {
+                    div()
+                        .text_xs()
+                        .text_color(fg_dim)
+                        .child("Выберите трек")
+                        .into_any_element()
+                } else {
+                    h_flex()
+                        .flex_wrap()
+                        .gap_x(px(4.))
+                        .text_xs()
+                        .text_color(fg_dim)
+                        .children(artists.into_iter().enumerate().map(|(i, artist_name)| {
+                            let app = app.clone();
+                            let target = artist_name.clone();
+                            let label = if i == 0 {
+                                artist_name
+                            } else {
+                                format!(", {artist_name}")
+                            };
                             div()
-                                .text_xs()
-                                .text_color(fg_dim)
-                                .child("Выберите трек")
-                                .into_any_element()
-                        } else {
-                            h_flex()
-                                .flex_wrap()
-                                .gap_x(px(4.))
-                                .text_xs()
-                                .text_color(fg_dim)
-                                .children(artists.into_iter().enumerate().map(|(i, artist_name)| {
-                                    let app = app.clone();
-                                    let target = artist_name.clone();
-                                    let label = if i == 0 {
-                                        artist_name
-                                    } else {
-                                        format!(", {artist_name}")
-                                    };
-                                    div()
-                                        .id(format!("player-artist-{i}"))
-                                        .cursor_pointer()
-                                        .hover(move |s| s.text_color(fg).underline())
-                                        .on_click(move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            let name = target.clone();
-                                            app.update(cx, |state, cx| {
-                                                state.open_artist(name);
-                                                cx.notify();
-                                            });
-                                        })
-                                        .child(label)
-                                }))
-                                .into_any_element()
-                        }),
-                ),
+                                .id(format!("player-artist-{i}"))
+                                .cursor_pointer()
+                                .hover(move |s| s.text_color(fg).underline())
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let name = target.clone();
+                                    app.update(cx, |state, cx| {
+                                        state.open_artist(name);
+                                        cx.notify();
+                                    });
+                                })
+                                .child(label)
+                        }))
+                        .into_any_element()
+                }),
+        )
+        // Middle: large cover artwork filling the card
+        .child(
+            div()
+                .w_full()
+                .flex_1()
+                .min_h(px(120.))
+                .rounded_xl()
+                .bg(cover_bg)
+                .overflow_hidden()
+                .when_some(cover.clone(), |this, cover| {
+                    this.child(
+                        img(ImageSource::Image(cover))
+                            .size_full()
+                            .object_fit(ObjectFit::Cover),
+                    )
+                })
+                .when(cover.is_none(), |this| {
+                    this.flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(44.))
+                        .text_color(fg_dim.opacity(0.65))
+                        .child("♪")
+                }),
         )
         // Bottom: seek + transport + compact volume
         .child(

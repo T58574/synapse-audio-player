@@ -158,10 +158,16 @@ impl LibraryScanner {
         }
 
         let audio_files = collect_audio_files(dir);
+        let excluded = self.db.get_excluded_paths().unwrap_or_default();
         let mut final_tracks = Vec::with_capacity(audio_files.len());
         let mut to_analyze = Vec::new();
 
         for file in audio_files {
+            let path_str = file.to_string_lossy().to_string();
+            if excluded.contains(&path_str) {
+                continue;
+            }
+
             let metadata = match fs::metadata(&file) {
                 Ok(m) => m,
                 Err(_) => continue,
@@ -174,8 +180,6 @@ impl LibraryScanner {
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-
-            let path_str = file.to_string_lossy().to_string();
 
             if let Ok(Some(cached)) = self.db.get_track(&path_str) {
                 if cached.size == size && cached.mod_time == mod_time && cached.mix_out_sec > 0.0 {

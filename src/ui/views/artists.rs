@@ -1,10 +1,10 @@
 //! Uniform Artists table and Artist Card detail view.
 
-use super::library::{render_track_row, table_header};
+use super::library::{render_track_row, selection_bar, table_header};
 use super::RootView;
 use crate::ui::artists::split_artists;
 use crate::ui::format::format_total_duration;
-use crate::ui::state::View;
+use crate::ui::state::{TrackClickScope, View};
 use crate::ui::theme;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -25,7 +25,6 @@ pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
     let border = theme::c(theme::C_BORDER);
     let bg = theme::c(theme::C_BG);
     let hover = theme::c(theme::C_SURFACE_HI);
-    let show_search = state.show_search || !state.search.is_empty();
 
     let needle = state.search.trim().to_lowercase();
     let artists: Vec<_> = state
@@ -70,9 +69,7 @@ pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
                                 .child(format!("{} артистов", artists.len())),
                         ),
                 )
-                .when(show_search, |this| {
-                    this.child(Input::new(&state.search_input).w(px(300.)))
-                }),
+                .child(Input::new(&state.search_input).w(px(300.))),
         )
         .child(
             h_flex()
@@ -212,6 +209,8 @@ pub fn detail_view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElem
     let hover = theme::c(theme::C_SURFACE_HI);
     let playing_path = state.playing_path.clone();
     let is_playing = state.playback.playing;
+    let selected_tracks = state.selected_tracks.clone();
+    let selected_count = selected_tracks.len();
 
     let artist_tracks: Vec<_> = state
         .tracks
@@ -257,21 +256,30 @@ pub fn detail_view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElem
                 .pb_4()
                 .gap_3()
                 .child(
-                    div()
-                        .id("artist-back")
-                        .w(px(140.))
-                        .text_xs()
-                        .text_color(dim)
-                        .cursor_pointer()
-                        .hover(move |s| s.text_color(text))
-                        .on_click(move |_, _, cx| {
-                            app_back.update(cx, |state, cx| {
-                                state.selected_artist = None;
-                                state.set_view(View::Artists);
-                                cx.notify();
-                            });
-                        })
-                        .child("← Все артисты"),
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .id("artist-back")
+                                .w(px(140.))
+                                .text_xs()
+                                .text_color(dim)
+                                .cursor_pointer()
+                                .hover(move |s| s.text_color(text))
+                                .on_click(move |_, _, cx| {
+                                    app_back.update(cx, |state, cx| {
+                                        state.selected_artist = None;
+                                        state.set_view(View::Artists);
+                                        cx.notify();
+                                    });
+                                })
+                                .child("← Все артисты"),
+                        )
+                        .when(selected_count > 0, |this| {
+                            this.child(selection_bar(app.clone(), selected_count, false))
+                        }),
                 )
                 .child(
                     h_flex()
@@ -313,7 +321,7 @@ pub fn detail_view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElem
                                         .font_bold()
                                         .truncate()
                                         .text_color(text)
-                                        .child(artist_name),
+                                        .child(artist_name.clone()),
                                 )
                                 .child(div().text_xs().text_color(dim).child(format!(
                                     "{} · {} треков · {}",
@@ -361,11 +369,15 @@ pub fn detail_view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElem
                 .min_h_0()
                 .overflow_y_scroll()
                 .children(artist_tracks.iter().enumerate().map(|(index, track)| {
+                    let is_selected = selected_tracks.contains(&track.file_path);
                     render_track_row(
                         index,
                         track,
                         playing_path.as_deref(),
                         is_playing,
+                        is_selected,
+                        TrackClickScope::Artist(artist_name.clone()),
+                        None,
                         app.clone(),
                         bg,
                         hover,

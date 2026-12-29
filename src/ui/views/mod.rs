@@ -408,17 +408,27 @@ impl RootView {
             if event.keystroke.key == "escape" {
                 self.app.update(cx, |state, cx| {
                     state.set_search(String::new());
-                    state.show_search = false;
                     state.search_input.update(cx, |input, cx| {
                         input.set_value(String::new(), window, cx);
                     });
                     cx.notify();
                 });
+                window.focus(&self.focus_handle, cx);
             }
             return;
         }
 
         match event.keystroke.key.as_str() {
+            "delete" | "backspace" => {
+                self.app.update(cx, |state, cx| {
+                    if matches!(state.view, View::Library | View::Wave | View::ArtistDetail)
+                        && !state.selected_tracks.is_empty()
+                    {
+                        state.delete_selected_tracks();
+                        cx.notify();
+                    }
+                });
+            }
             "space" => {
                 self.app.update(cx, |state, cx| {
                     state.toggle_play();
@@ -504,7 +514,9 @@ impl RootView {
             }
             "escape" => {
                 self.app.update(cx, |state, cx| {
-                    if state.show_equalizer {
+                    if !state.selected_tracks.is_empty() {
+                        state.clear_selection();
+                    } else if state.show_equalizer {
                         state.show_equalizer = false;
                     } else if state.show_queue {
                         state.show_queue = false;
