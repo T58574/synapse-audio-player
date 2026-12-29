@@ -50,7 +50,7 @@ pub fn build_artist_cards(tracks: &[TrackRecord]) -> Vec<ArtistCard> {
             genre,
         })
         .collect();
-    list.sort_by_key(|card| card.name.to_lowercase());
+    list.sort_by_cached_key(|card| card.name.to_lowercase());
     list
 }
 

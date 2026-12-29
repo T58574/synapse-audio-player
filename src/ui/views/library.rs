@@ -12,7 +12,6 @@ use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::component::v_virtual_list;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use std::rc::Rc;
 
 pub fn sidebar(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
     let app = root.app.clone();
@@ -168,7 +167,7 @@ pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
     let hover = theme::c(theme::C_SURFACE_HI);
     let playing_path = state.playing_path.clone();
     let playlist_for_rows = if is_wave { None } else { selected.clone() };
-    let item_sizes = Rc::new(vec![size(px(0.), px(38.)); state.filtered.len()]);
+    let item_sizes = state.track_item_sizes.clone();
 
     let heading = if is_wave {
         "Моя волна".to_string()
@@ -319,7 +318,7 @@ pub fn selection_bar(
                 .hover(move |s| s.bg(danger.opacity(0.16)))
                 .on_click(move |_, _, cx| {
                     app_del.update(cx, |state, cx| {
-                        state.delete_selected_tracks();
+                        state.request_delete_selected();
                         cx.notify();
                     });
                 })
@@ -552,11 +551,7 @@ pub fn render_track_row(
                             let path = delete_path.clone();
                             let pl = playlist_name.clone();
                             app_del.update(cx, |state, cx| {
-                                if let Some(name) = pl {
-                                    state.remove_track_from_playlist(&name, &path);
-                                } else {
-                                    state.delete_tracks(&[path]);
-                                }
+                                state.request_delete_single(path, pl);
                                 cx.notify();
                             });
                         })

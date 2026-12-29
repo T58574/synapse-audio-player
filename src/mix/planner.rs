@@ -26,7 +26,11 @@ fn parse_camelot(key: &str) -> Option<(i32, bool)> {
 
 /// Harmonic compatibility score in [0.0, 1.0] using the Camelot wheel.
 pub fn camelot_score(key_a: &str, key_b: &str) -> f64 {
-    let (Some((na, ma)), Some((nb, mb))) = (parse_camelot(key_a), parse_camelot(key_b)) else {
+    camelot_score_parsed(parse_camelot(key_a), parse_camelot(key_b))
+}
+
+fn camelot_score_parsed(a: Option<(i32, bool)>, b: Option<(i32, bool)>) -> f64 {
+    let (Some((na, ma)), Some((nb, mb))) = (a, b) else {
         return 0.5;
     };
     let diff = ((na - nb).rem_euclid(12)).min((nb - na).rem_euclid(12));
@@ -83,8 +87,12 @@ pub fn plan_mix_queue(pool: &[TrackRecord], profile: &StyleProfile, seed: u64) -
     }
 
     let mut rng = if seed == 0 { 0x9E3779B97F4A7C15 } else { seed };
+    let prepared: Vec<(Option<(i32, bool)>, String)> = pool
+        .iter()
+        .map(|t| (parse_camelot(&t.key_signature), t.artist.trim().to_lowercase()))
+        .collect();
     let mut remaining: Vec<usize> = (0..pool.len()).collect();
-    let mut ordered: Vec<TrackRecord> = Vec::with_capacity(pool.len());
+    let mut ordered_indices: Vec<usize> = Vec::with_capacity(pool.len());
 
     // Pick opening track: prefer tracks inside the style's BPM sweet spot with moderate warmup energy
     let mut start_candidates: Vec<(usize, f64)> = remaining
@@ -106,22 +114,24 @@ pub fn plan_mix_queue(pool: &[TrackRecord], profile: &StyleProfile, seed: u64) -
     start_candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     let first_pos = start_candidates[0].0;
     let first_idx = remaining.swap_remove(first_pos);
-    ordered.push(pool[first_idx].clone());
+    ordered_indices.push(first_idx);
 
     let total = pool.len();
     while !remaining.is_empty() {
-        let prev = ordered.last().unwrap();
-        let step = ordered.len();
+        let prev_idx = *ordered_indices.last().unwrap();
+        let prev = &pool[prev_idx];
+        let (prev_camelot, prev_artist) = &prepared[prev_idx];
+        let step = ordered_indices.len();
         // Gentle energy wave (period ~8 tracks) so the mix breathes naturally
         let target_energy = 0.55 + 0.25 * (step as f64 * std::f64::consts::PI / 4.0).sin();
-        let prev_artist = prev.artist.trim().to_lowercase();
 
         let mut best_pos = 0usize;
         let mut best_score = f64::NEG_INFINITY;
 
         for (pos, &idx) in remaining.iter().enumerate() {
             let cand = &pool[idx];
-            let harm = camelot_score(&prev.key_signature, &cand.key_signature);
+            let (cand_camelot, cand_artist) = &prepared[idx];
+            let harm = camelot_score_parsed(*prev_camelot, *cand_camelot);
             let tempo = bpm_score(prev.bpm, cand.bpm);
             let energy_fit = 1.0 - (cand.energy as f64 - target_energy).abs().clamp(0.0, 1.0);
             let timbre_fit = 1.0
@@ -131,7 +141,7 @@ pub fn plan_mix_queue(pool: &[TrackRecord], profile: &StyleProfile, seed: u64) -
 
             let same_artist_penalty = if !prev_artist.is_empty()
                 && prev_artist != "unknown artist"
-                && cand.artist.trim().to_lowercase() == prev_artist
+                && cand_artist == prev_artist
             {
                 -0.85
             } else {
@@ -155,13 +165,13 @@ pub fn plan_mix_queue(pool: &[TrackRecord], profile: &StyleProfile, seed: u64) -
         }
 
         let chosen_idx = remaining.swap_remove(best_pos);
-        ordered.push(pool[chosen_idx].clone());
-        if ordered.len() >= total {
+        ordered_indices.push(chosen_idx);
+        if ordered_indices.len() >= total {
             break;
         }
     }
 
-    ordered
+    ordered_indices.into_iter().map(|i| pool[i].clone()).collect()
 }
 
 #[cfg(test)]

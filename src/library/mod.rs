@@ -35,12 +35,20 @@ impl LibraryManager {
         self.scanner.scan_directory(dir).await
     }
 
+    pub async fn scan_directory_fast(&self, dir: &Path) -> std::io::Result<usize> {
+        self.scanner.scan_directory_fast(dir).await
+    }
+
     pub async fn scan_default(&self) -> std::io::Result<Vec<TrackRecord>> {
         self.scanner.scan_default().await
     }
 
     pub fn get_all_tracks(&self) -> rusqlite::Result<Vec<TrackRecord>> {
         self.db.get_all_tracks()
+    }
+
+    pub fn get_all_tracks_meta(&self) -> rusqlite::Result<Vec<TrackRecord>> {
+        self.db.get_all_tracks_meta()
     }
 
     pub fn get_track(&self, path: &str) -> rusqlite::Result<Option<TrackRecord>> {
@@ -57,6 +65,14 @@ impl LibraryManager {
 
     pub fn delete_tracks(&self, paths: &[String]) -> rusqlite::Result<()> {
         self.db.delete_tracks(paths)
+    }
+
+    pub fn purge_tracks(&self, paths: &[String]) -> rusqlite::Result<()> {
+        self.db.purge_tracks(paths)
+    }
+
+    pub fn compact(&self) {
+        self.db.compact();
     }
 
     pub fn get_excluded_paths(&self) -> rusqlite::Result<std::collections::HashSet<String>> {

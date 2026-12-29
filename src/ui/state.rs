@@ -19,6 +19,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,6 +37,13 @@ pub enum TrackClickScope {
     Artist(String),
 }
 
+#[derive(Clone)]
+pub struct PendingDelete {
+    pub paths: Vec<String>,
+    pub display_label: String,
+    pub playlist_name: Option<String>,
+}
+
 pub struct AppState {
     pub rt: tokio::runtime::Runtime,
     pub audio: AudioManager,
@@ -43,9 +51,15 @@ pub struct AppState {
     pub player: PlayerState,
 
     pub tracks: Vec<TrackRecord>,
+    pub search_haystack: Vec<String>,
     pub filtered: Vec<usize>,
+    pub track_item_sizes: Rc<Vec<Size<Pixels>>>,
     pub playlists: Vec<PlaylistRecord>,
     pub artists: Vec<ArtistCard>,
+    pub artist_haystack: Vec<String>,
+    pub filtered_artists: Vec<usize>,
+    pub artist_item_sizes: Rc<Vec<Size<Pixels>>>,
+    pub artist_detail_indices: Vec<usize>,
     pub style_cards: Vec<StyleCard>,
     pub active_mix_style: Option<StyleId>,
     pub mix_bars: i32,
@@ -63,6 +77,7 @@ pub struct AppState {
     pub selected_artist: Option<String>,
     pub selected_tracks: HashSet<String>,
     pub selection_anchor: Option<String>,
+    pub pending_delete: Option<PendingDelete>,
     pub gradient_index: usize,
     pub show_equalizer: bool,
     pub show_queue: bool,
@@ -124,18 +139,19 @@ impl AppState {
         )
         .detach();
 
-        let mut tracks = library.get_all_tracks().unwrap_or_default();
-        for track in &mut tracks {
-            track.waveform.clear();
-            track.waveform.shrink_to_fit();
-        }
+        let mut tracks = library.get_all_tracks_meta().unwrap_or_default();
         tracks.shrink_to_fit();
         library.shrink_memory();
 
+        let search_haystack = build_search_haystack(&tracks);
         let playlists = library.get_playlists().unwrap_or_default();
         let artists = artists::build_artist_cards(&tracks);
+        let artist_haystack = build_artist_haystack(&artists);
+        let filtered_artists: Vec<usize> = (0..artists.len()).collect();
+        let artist_item_sizes = Rc::new(vec![size(px(0.), px(42.)); filtered_artists.len()]);
         let style_cards = build_style_cards(&tracks);
-        let filtered = (0..tracks.len()).collect();
+        let filtered: Vec<usize> = (0..tracks.len()).collect();
+        let track_item_sizes = Rc::new(vec![size(px(0.), px(38.)); filtered.len()]);
         let devices = audio.get_audio_devices();
 
         let setting = |key: &str| library.get_setting(key).ok().flatten();
@@ -163,9 +179,15 @@ impl AppState {
             library,
             player,
             tracks,
+            search_haystack,
             filtered,
+            track_item_sizes,
             playlists,
             artists,
+            artist_haystack,
+            filtered_artists,
+            artist_item_sizes,
+            artist_detail_indices: Vec::new(),
             style_cards,
             active_mix_style: None,
             mix_bars: 8,
@@ -182,6 +204,7 @@ impl AppState {
             selected_artist: None,
             selected_tracks: HashSet::new(),
             selection_anchor: None,
+            pending_delete: None,
             gradient_index: super::theme::random_gradient_index(None),
             show_equalizer: false,
             show_queue: false,
@@ -492,18 +515,17 @@ impl AppState {
     // --------------------------------------------------------------- library
 
     fn reload_library(&mut self) {
-        let mut tracks = self.library.get_all_tracks().unwrap_or_default();
-        for track in &mut tracks {
-            track.waveform.clear();
-            track.waveform.shrink_to_fit();
-        }
+        let mut tracks = self.library.get_all_tracks_meta().unwrap_or_default();
         tracks.shrink_to_fit();
         self.library.shrink_memory();
         self.tracks = tracks;
+        self.search_haystack = build_search_haystack(&self.tracks);
         self.playlists = self.library.get_playlists().unwrap_or_default();
         self.artists = artists::build_artist_cards(&self.tracks);
+        self.artist_haystack = build_artist_haystack(&self.artists);
         self.style_cards = build_style_cards(&self.tracks);
         self.refresh_filter();
+        self.refresh_artist_detail();
     }
 
     pub fn refresh_playlists(&mut self) {
@@ -618,16 +640,106 @@ impl AppState {
         ));
     }
 
-    pub fn delete_tracks(&mut self, paths: &[String]) {
+    pub fn request_delete_single(&mut self, path: String, playlist_name: Option<String>) {
+        let label = self
+            .tracks
+            .iter()
+            .find(|t| t.file_path == path)
+            .map(|t| format!("{} - {}", t.artist, t.title))
+            .unwrap_or_else(|| path.clone());
+        self.pending_delete = Some(PendingDelete {
+            paths: vec![path],
+            display_label: label,
+            playlist_name,
+        });
+    }
+
+    pub fn request_delete_selected(&mut self) {
+        if self.selected_tracks.is_empty() {
+            return;
+        }
+        let paths: Vec<String> = self.selected_tracks.iter().cloned().collect();
+        let playlist_name = if self.view == View::Library {
+            self.selected_playlist.clone()
+        } else {
+            None
+        };
+        let display_label = if paths.len() == 1 {
+            let p = &paths[0];
+            self.tracks
+                .iter()
+                .find(|t| &t.file_path == p)
+                .map(|t| format!("{} - {}", t.artist, t.title))
+                .unwrap_or_else(|| p.clone())
+        } else {
+            format!("{} треков", paths.len())
+        };
+        self.pending_delete = Some(PendingDelete {
+            paths,
+            display_label,
+            playlist_name,
+        });
+    }
+
+    pub fn cancel_pending_delete(&mut self) {
+        self.pending_delete = None;
+    }
+
+    pub fn confirm_pending_delete(&mut self) {
+        let Some(pending) = self.pending_delete.take() else {
+            return;
+        };
+        if let Some(playlist_name) = pending.playlist_name {
+            self.remove_tracks_from_playlist(&playlist_name, &pending.paths);
+        } else {
+            self.delete_tracks_permanently(&pending.paths);
+        }
+    }
+
+    pub fn delete_tracks_permanently(&mut self, paths: &[String]) {
         if paths.is_empty() {
             return;
         }
-        let path_set: HashSet<&str> = paths.iter().map(String::as_str).collect();
-        if let Err(err) = self.library.delete_tracks(paths) {
-            self.status = format!("Ошибка удаления: {err}");
-            diagnostics::line(&format!("delete_tracks failed: {err}"));
+
+        let mut purged_paths: Vec<String> = Vec::with_capacity(paths.len());
+        let mut locked_count = 0usize;
+        let mut failed_count = 0usize;
+
+        for path in paths {
+            let p = std::path::Path::new(path);
+            match std::fs::remove_file(p) {
+                Ok(()) => purged_paths.push(path.clone()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    purged_paths.push(path.clone());
+                }
+                Err(err) => {
+                    if err.raw_os_error() == Some(32) {
+                        locked_count += 1;
+                    } else {
+                        failed_count += 1;
+                    }
+                    diagnostics::line(&format!("remove_file failed for {path}: {err}"));
+                }
+            }
+        }
+
+        if purged_paths.is_empty() {
+            if locked_count > 0 {
+                self.status =
+                    "Файл занят плеером: переключи на другой трек и повтори удаление".to_string();
+            } else {
+                self.status = format!("Не удалось удалить файлы с диска ({failed_count})");
+            }
             return;
         }
+
+        let path_set: HashSet<&str> = purged_paths.iter().map(String::as_str).collect();
+        if let Err(err) = self.library.purge_tracks(&purged_paths) {
+            self.status = format!("Ошибка очистки БД: {err}");
+            diagnostics::line(&format!("purge_tracks failed: {err}"));
+            return;
+        }
+        self.library.compact();
 
         // Remove from queue, history, and selection
         self.player
@@ -692,28 +804,26 @@ impl AppState {
 
         self.tracks
             .retain(|t| !path_set.contains(t.file_path.as_str()));
+        self.search_haystack = build_search_haystack(&self.tracks);
         self.playlists = self.library.get_playlists().unwrap_or_default();
         self.artists = artists::build_artist_cards(&self.tracks);
+        self.artist_haystack = build_artist_haystack(&self.artists);
         self.style_cards = build_style_cards(&self.tracks);
         self.refresh_filter();
+        self.refresh_artist_detail();
 
-        let count = paths.len();
-        self.status = format!("Удалено из библиотеки: {count}");
-        diagnostics::line(&format!("deleted {count} tracks from library"));
-    }
-
-    pub fn delete_selected_tracks(&mut self) {
-        if self.selected_tracks.is_empty() {
-            return;
+        let count = purged_paths.len();
+        if locked_count > 0 || failed_count > 0 {
+            let skipped = locked_count + failed_count;
+            self.status = format!(
+                "Удалено с диска и из кеша: {count} (пропущено: {skipped}, файл занят или нет доступа)"
+            );
+        } else {
+            self.status = format!("Удалено с диска и из кеша: {count}");
         }
-        let paths: Vec<String> = self.selected_tracks.iter().cloned().collect();
-        if self.view == View::Library {
-            if let Some(playlist_name) = self.selected_playlist.clone() {
-                self.remove_tracks_from_playlist(&playlist_name, &paths);
-                return;
-            }
-        }
-        self.delete_tracks(&paths);
+        diagnostics::line(&format!(
+            "permanently deleted {count} tracks (locked={locked_count}, failed={failed_count})"
+        ));
     }
 
     pub fn clear_selection(&mut self) {
@@ -735,15 +845,10 @@ impl AppState {
                     .iter()
                     .map(|&i| self.tracks[i].file_path.clone())
                     .collect(),
-                TrackClickScope::Artist(artist_name) => self
-                    .tracks
+                TrackClickScope::Artist(_) => self
+                    .artist_detail_indices
                     .iter()
-                    .filter(|t| {
-                        artists::split_artists(&t.artist)
-                            .iter()
-                            .any(|a| a.eq_ignore_ascii_case(&artist_name))
-                    })
-                    .map(|t| t.file_path.clone())
+                    .filter_map(|&i| self.tracks.get(i).map(|t| t.file_path.clone()))
                     .collect(),
             };
 
@@ -809,7 +914,7 @@ impl AppState {
             .tracks
             .iter()
             .enumerate()
-            .filter(|(_, track)| {
+            .filter(|(index, track)| {
                 if let Some(paths) = &playlist_paths {
                     if !paths.contains(track.file_path.as_str()) {
                         return false;
@@ -818,12 +923,29 @@ impl AppState {
                 if needle.is_empty() {
                     return true;
                 }
-                track.title.to_lowercase().contains(&needle)
-                    || track.artist.to_lowercase().contains(&needle)
-                    || track.key_signature.to_lowercase().contains(&needle)
+                self.search_haystack
+                    .get(*index)
+                    .map(|h| h.contains(&needle))
+                    .unwrap_or(false)
             })
             .map(|(index, _)| index)
             .collect();
+        if self.track_item_sizes.len() != self.filtered.len() {
+            self.track_item_sizes = Rc::new(vec![size(px(0.), px(38.)); self.filtered.len()]);
+        }
+
+        self.filtered_artists = self
+            .artist_haystack
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| needle.is_empty() || h.contains(&needle))
+            .map(|(index, _)| index)
+            .collect();
+        if self.artist_item_sizes.len() != self.filtered_artists.len() {
+            self.artist_item_sizes =
+                Rc::new(vec![size(px(0.), px(42.)); self.filtered_artists.len()]);
+        }
+
         if self.shuffle {
             let current = self.playing_path.as_ref().and_then(|path| {
                 self.filtered
@@ -833,6 +955,24 @@ impl AppState {
             self.shuffle_deck.rebuild(self.filtered.len(), current);
         }
         self.summary = self.compute_summary();
+    }
+
+    fn refresh_artist_detail(&mut self) {
+        let Some(artist_name) = self.selected_artist.as_deref() else {
+            self.artist_detail_indices.clear();
+            return;
+        };
+        self.artist_detail_indices = self
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                artists::split_artists(&t.artist)
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(artist_name))
+            })
+            .map(|(i, _)| i)
+            .collect();
     }
 
     /// Rendered in the library toolbar; cached so a 30 FPS ticker does not
@@ -885,10 +1025,9 @@ impl AppState {
         let library = self.library.clone();
         let pending = self.pending.clone();
         self.rt.spawn(async move {
-            match library.scan_directory(&dir).await {
-                Ok(tracks) => {
-                    library.shrink_memory();
-                    diagnostics::line(&format!("scan ok: {} tracks", tracks.len()));
+            match library.scan_directory_fast(&dir).await {
+                Ok(updated) => {
+                    diagnostics::line(&format!("scan ok: {updated} updated"));
                     pending.lock().unwrap().push(UiMsg::LibraryChanged);
                 }
                 Err(error) => {
@@ -1363,6 +1502,7 @@ impl AppState {
     pub fn open_artist(&mut self, name: String) {
         self.selected_artist = Some(name);
         self.clear_selection();
+        self.refresh_artist_detail();
         self.view = View::ArtistDetail;
     }
 
@@ -1491,6 +1631,27 @@ impl AppState {
         self.library.set_setting("music_dir", &self.music_dir).ok();
         self.scan_directory(dir);
     }
+}
+
+fn build_search_haystack(tracks: &[TrackRecord]) -> Vec<String> {
+    tracks
+        .iter()
+        .map(|t| {
+            format!(
+                "{}\0{}\0{}",
+                t.title.to_lowercase(),
+                t.artist.to_lowercase(),
+                t.key_signature.to_lowercase()
+            )
+        })
+        .collect()
+}
+
+fn build_artist_haystack(artists: &[ArtistCard]) -> Vec<String> {
+    artists
+        .iter()
+        .map(|a| format!("{}\0{}", a.name.to_lowercase(), a.genre.to_lowercase()))
+        .collect()
 }
 
 pub fn default_music_dir() -> String {

@@ -400,6 +400,17 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let has_modal = self.app.read(cx).pending_delete.is_some();
+        if has_modal {
+            if event.keystroke.key == "escape" {
+                self.app.update(cx, |state, cx| {
+                    state.cancel_pending_delete();
+                    cx.notify();
+                });
+            }
+            return;
+        }
+
         let search_focused = {
             let state = self.app.read(cx);
             state.search_input.read(cx).focus_handle(cx).is_focused(window)
@@ -424,7 +435,7 @@ impl RootView {
                     if matches!(state.view, View::Library | View::Wave | View::ArtistDetail)
                         && !state.selected_tracks.is_empty()
                     {
-                        state.delete_selected_tracks();
+                        state.request_delete_selected();
                         cx.notify();
                     }
                 });
@@ -532,20 +543,152 @@ impl RootView {
     }
 }
 
+impl RootView {
+    fn delete_confirm_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pending = self.app.read(cx).pending_delete.clone()?;
+        let app_cancel = self.app.clone();
+        let app_backdrop = self.app.clone();
+        let app_confirm = self.app.clone();
+
+        let is_playlist = pending.playlist_name.is_some();
+        let title = if is_playlist {
+            "Убрать из плейлиста?".to_string()
+        } else {
+            "Удалить с диска?".to_string()
+        };
+        let description = if let Some(pl) = pending.playlist_name {
+            format!("«{}» будет убран из плейлиста «{}». Файл на диске останется.", pending.display_label, pl)
+        } else {
+            format!(
+                "«{}» будет удалён с диска и из кеша базы данных. Отменить это действие нельзя.",
+                pending.display_label
+            )
+        };
+        let confirm_label = if is_playlist {
+            "Убрать"
+        } else {
+            "Удалить навсегда"
+        };
+
+        let surface = theme::c(theme::C_SURFACE);
+        let surface_hi = theme::c(theme::C_SURFACE_HI);
+        let border = theme::c(theme::C_BORDER);
+        let text = theme::c(theme::C_TEXT);
+        let dim = theme::c(theme::C_TEXT_DIM);
+        let danger: Hsla = rgb(0xEF4444).into();
+
+        Some(
+            div()
+                .id("delete-confirm-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(theme::c(0x000000).opacity(0.62))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(move |_, _, cx| {
+                    app_backdrop.update(cx, |state, cx| {
+                        state.cancel_pending_delete();
+                        cx.notify();
+                    });
+                })
+                .child(
+                    v_flex()
+                        .id("delete-confirm-dialog")
+                        .w(px(400.))
+                        .p_5()
+                        .gap_4()
+                        .rounded_2xl()
+                        .bg(surface)
+                        .border_1()
+                        .border_color(border)
+                        .on_click(|_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            v_flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_bold()
+                                        .text_color(text)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(dim)
+                                        .child(description),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("delete-cancel-btn")
+                                        .px_3p5()
+                                        .py_2()
+                                        .rounded_lg()
+                                        .text_sm()
+                                        .cursor_pointer()
+                                        .bg(surface_hi)
+                                        .text_color(text)
+                                        .hover(|s| s.opacity(0.88))
+                                        .on_click(move |_, _, cx| {
+                                            app_cancel.update(cx, |state, cx| {
+                                                state.cancel_pending_delete();
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child("Отмена"),
+                                )
+                                .child(
+                                    div()
+                                        .id("delete-confirm-btn")
+                                        .px_3p5()
+                                        .py_2()
+                                        .rounded_lg()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .cursor_pointer()
+                                        .bg(danger)
+                                        .text_color(text)
+                                        .hover(|s| s.opacity(0.88))
+                                        .on_click(move |_, _, cx| {
+                                            app_confirm.update(cx, |state, cx| {
+                                                state.confirm_pending_delete();
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(confirm_label),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_sliders(window, cx);
+        let modal = self.delete_confirm_modal(cx);
         v_flex()
             .id("root-shell")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_key_down(event, window, cx);
             }))
+            .relative()
             .size_full()
             .bg(theme::c(theme::C_BG))
             .text_color(theme::c(theme::C_TEXT))
             .child(self.header(cx))
             .child(self.body(cx))
+            .when_some(modal, |this, modal| this.child(modal))
     }
 }
 

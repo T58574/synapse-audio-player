@@ -18,7 +18,6 @@ pub struct StyleCard {
 /// Returns `None` when the tag is missing, generic ("Unknown Genre", "Music"), or mojibake.
 pub fn classify_track_by_tag(genre: &str, artist: &str, title: &str) -> Option<StyleId> {
     let g = genre.trim().to_lowercase();
-    let combined_hint = format!("{} {}", artist.to_lowercase(), title.to_lowercase());
 
     if !g.is_empty() && g != "unknown genre" && g != "music" && g != "other" && !g.contains('\u{fffd}') {
         // Techno / Industrial / Acid
@@ -118,6 +117,7 @@ pub fn classify_track_by_tag(genre: &str, artist: &str, title: &str) -> Option<S
     }
 
     // Light keyword fallback in title/artist for untagged remixes/OSTs
+    let combined_hint = format!("{} {}", artist.to_lowercase(), title.to_lowercase());
     if combined_hint.contains("phonk") {
         return Some(StyleId::Phonk);
     }

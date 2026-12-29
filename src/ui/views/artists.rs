@@ -2,7 +2,6 @@
 
 use super::library::{render_track_row, selection_bar, table_header};
 use super::RootView;
-use crate::ui::artists::split_artists;
 use crate::ui::format::format_total_duration;
 use crate::ui::state::{TrackClickScope, View};
 use crate::ui::theme;
@@ -14,7 +13,6 @@ use gpui_kit::component::v_virtual_list;
 use gpui_kit::component::{h_flex, v_flex, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use std::rc::Rc;
 
 pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
     let app = root.app.clone();
@@ -26,19 +24,8 @@ pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
     let bg = theme::c(theme::C_BG);
     let hover = theme::c(theme::C_SURFACE_HI);
 
-    let needle = state.search.trim().to_lowercase();
-    let artists: Vec<_> = state
-        .artists
-        .iter()
-        .filter(|a| {
-            needle.is_empty()
-                || a.name.to_lowercase().contains(&needle)
-                || a.genre.to_lowercase().contains(&needle)
-        })
-        .cloned()
-        .collect();
-
-    let item_sizes = Rc::new(vec![size(px(0.), px(42.)); artists.len()]);
+    let artist_count = state.filtered_artists.len();
+    let item_sizes = state.artist_item_sizes.clone();
 
     v_flex()
         .size_full()
@@ -66,7 +53,7 @@ pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
                             div()
                                 .text_xs()
                                 .text_color(dim)
-                                .child(format!("{} артистов", artists.len())),
+                                .child(format!("{} артистов", artist_count)),
                         ),
                 )
                 .child(Input::new(&state.search_input).w(px(300.))),
@@ -92,7 +79,7 @@ pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
                 .size_full()
                 .relative()
                 .overflow_hidden()
-                .when(artists.is_empty(), |this| {
+                .when(artist_count == 0, |this| {
                     this.child(
                         div()
                             .size_full()
@@ -104,18 +91,20 @@ pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
                             .child("Артисты не найдены"),
                     )
                 })
-                .when(!artists.is_empty(), |this| {
-                    let artists = Rc::new(artists);
+                .when(artist_count > 0, |this| {
                     this.child(
                         v_virtual_list(
                             cx.entity(),
                             "artists-list",
                             item_sizes,
-                            move |_root, range: std::ops::Range<usize>, _window, _cx| {
-                                let app = app.clone();
+                            move |root, range: std::ops::Range<usize>, _window, cx| {
+                                let state = root.app.read(cx);
                                 range
                                     .map(|index| {
-                                        let Some(artist) = artists.get(index) else {
+                                        let Some(&artist_idx) = state.filtered_artists.get(index) else {
+                                            return div().into_any_element();
+                                        };
+                                        let Some(artist) = state.artists.get(artist_idx) else {
                                             return div().into_any_element();
                                         };
                                         let name = artist.name.clone();
@@ -213,14 +202,9 @@ pub fn detail_view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElem
     let selected_count = selected_tracks.len();
 
     let artist_tracks: Vec<_> = state
-        .tracks
+        .artist_detail_indices
         .iter()
-        .filter(|t| {
-            split_artists(&t.artist)
-                .iter()
-                .any(|a| a.eq_ignore_ascii_case(&artist_name))
-        })
-        .cloned()
+        .filter_map(|&i| state.tracks.get(i))
         .collect();
 
     let total_sec: f64 = artist_tracks.iter().map(|t| t.duration_sec).sum();

@@ -322,6 +322,76 @@ impl LibraryDb {
         let _ = conn.execute_batch("PRAGMA shrink_memory;");
     }
 
+    pub fn get_all_tracks_meta(&self) -> rusqlite::Result<Vec<TrackRecord>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT file_path, title, artist, genre, mood, bpm, key_signature,
+                    duration_sec, size, mod_time,
+                    beat_offset_sec, mix_in_sec, mix_out_sec, loudness_db,
+                    energy, bass_ratio, brightness, percussiveness
+             FROM tracks
+             ORDER BY artist ASC, title ASC",
+        )?;
+
+        let rows = stmt.query_map([], |row| {
+            Ok(TrackRecord {
+                file_path: row.get(0)?,
+                title: row.get(1)?,
+                artist: row.get(2)?,
+                genre: row.get(3)?,
+                mood: row.get(4)?,
+                bpm: row.get(5)?,
+                key_signature: row.get(6)?,
+                duration_sec: row.get(7)?,
+                waveform: Vec::new(),
+                size: row.get(8)?,
+                mod_time: row.get(9)?,
+                beat_offset_sec: row.get(10)?,
+                mix_in_sec: row.get(11)?,
+                mix_out_sec: row.get(12)?,
+                loudness_db: row.get(13)?,
+                energy: row.get::<_, f64>(14)? as f32,
+                bass_ratio: row.get::<_, f64>(15)? as f32,
+                brightness: row.get::<_, f64>(16)? as f32,
+                percussiveness: row.get::<_, f64>(17)? as f32,
+            })
+        })?;
+
+        let mut tracks = Vec::new();
+        for track in rows {
+            tracks.push(track?);
+        }
+        Ok(tracks)
+    }
+
+    pub fn get_track_cache_index(
+        &self,
+    ) -> rusqlite::Result<std::collections::HashMap<String, (i64, i64, f64, bool)>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT file_path, size, mod_time, mix_out_sec,
+                    (title = '' OR artist = 'Unknown Artist' OR mood = '') AS needs_meta
+             FROM tracks",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                (
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, f64>(3)?,
+                    row.get::<_, i64>(4)? != 0,
+                ),
+            ))
+        })?;
+        let mut index = std::collections::HashMap::new();
+        for entry in rows {
+            let (path, meta) = entry?;
+            index.insert(path, meta);
+        }
+        Ok(index)
+    }
+
     pub fn get_all_tracks(&self) -> rusqlite::Result<Vec<TrackRecord>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
@@ -496,6 +566,35 @@ impl LibraryDb {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Permanently remove track rows, playlist links, and exclusions after disk deletion.
+    pub fn purge_tracks(&self, paths: &[String]) -> rusqlite::Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut del_pl =
+                tx.prepare("DELETE FROM playlist_tracks WHERE track_path = ?1")?;
+            let mut del_track = tx.prepare("DELETE FROM tracks WHERE file_path = ?1")?;
+            let mut del_excluded =
+                tx.prepare("DELETE FROM excluded_tracks WHERE file_path = ?1")?;
+            for path in paths {
+                del_pl.execute(params![path])?;
+                del_track.execute(params![path])?;
+                del_excluded.execute(params![path])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Checkpoint WAL, compact freed SQLite pages on disk, and release caches.
+    pub fn compact(&self) {
+        let conn = self.conn.lock();
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA shrink_memory;");
     }
 
     pub fn get_excluded_paths(&self) -> rusqlite::Result<std::collections::HashSet<String>> {
@@ -721,6 +820,26 @@ mod tests {
         assert!(excluded.contains("/music/a.mp3"));
         assert!(excluded.contains("/music/b.mp3"));
         assert!(!excluded.contains("/music/c.mp3"));
+
+        // get_all_tracks_meta omits waveform blobs
+        let meta_only = db.get_all_tracks_meta().unwrap();
+        assert_eq!(meta_only.len(), 1);
+        assert!(meta_only[0].waveform.is_empty());
+
+        // get_track_cache_index returns size, mod_time, mix_out_sec, needs_meta
+        let index = db.get_track_cache_index().unwrap();
+        assert_eq!(index.len(), 1);
+        let entry = index.get("/music/c.mp3").unwrap();
+        assert_eq!(entry.0, 1048576);
+        assert_eq!(entry.2, 198.0);
+        assert!(!entry.3);
+
+        // purge_tracks removes track rows, playlist links, and excluded entries
+        db.purge_tracks(&["/music/a.mp3".to_string(), "/music/c.mp3".to_string()])
+            .expect("purge tracks");
+        assert!(db.get_all_tracks_meta().unwrap().is_empty());
+        assert!(db.get_playlists().unwrap()[0].track_paths.is_empty());
+        assert!(!db.get_excluded_paths().unwrap().contains("/music/a.mp3"));
     }
 
     #[test]

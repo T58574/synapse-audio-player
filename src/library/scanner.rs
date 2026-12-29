@@ -150,6 +150,123 @@ impl LibraryScanner {
         })
     }
 
+    /// Fast directory scan that checks a single preloaded SQLite cache index
+    /// and never loads unchanged waveform BLOBs into memory.
+    /// Returns the number of newly analyzed/updated files.
+    pub async fn scan_directory_fast(&self, dir: &Path) -> std::io::Result<usize> {
+        if !dir.exists() {
+            return Ok(0);
+        }
+
+        let audio_files = collect_audio_files(dir);
+        let excluded = self.db.get_excluded_paths().unwrap_or_default();
+        let cache_index = self.db.get_track_cache_index().unwrap_or_default();
+        let mut to_analyze = Vec::new();
+        let mut updated_count = 0usize;
+
+        for file in audio_files {
+            let path_str = file.to_string_lossy().to_string();
+            if excluded.contains(&path_str) {
+                continue;
+            }
+
+            let metadata = match fs::metadata(&file) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+
+            let size = metadata.len() as i64;
+            let mod_time = metadata
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+
+            if let Some(&(cached_size, cached_mod, cached_mix_out, needs_meta)) =
+                cache_index.get(&path_str)
+            {
+                if cached_size == size && cached_mod == mod_time && cached_mix_out > 0.0 {
+                    if needs_meta {
+                        if let Ok(Some(cached)) = self.db.get_track(&path_str) {
+                            let meta = extract_metadata(&file);
+                            let mood = if cached.mood.is_empty() {
+                                determine_mood(cached.bpm, &cached.key_signature, &meta.genre)
+                            } else {
+                                cached.mood.clone()
+                            };
+                            let updated = TrackRecord {
+                                title: if cached.title.is_empty() {
+                                    meta.title
+                                } else {
+                                    cached.title
+                                },
+                                artist: if cached.artist == "Unknown Artist"
+                                    && meta.artist != "Unknown Artist"
+                                {
+                                    meta.artist
+                                } else {
+                                    cached.artist
+                                },
+                                genre: if cached.genre == "Unknown Genre"
+                                    && meta.genre != "Unknown Genre"
+                                {
+                                    meta.genre
+                                } else {
+                                    cached.genre
+                                },
+                                mood,
+                                ..cached
+                            };
+                            if self.db.upsert_track(&updated).is_ok() {
+                                updated_count += 1;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            to_analyze.push((file, size, mod_time));
+        }
+
+        if !to_analyze.is_empty() {
+            let concurrency = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4);
+            let semaphore = Arc::new(Semaphore::new(concurrency));
+            let mut join_handles = Vec::with_capacity(to_analyze.len());
+
+            for (path, size, mod_time) in to_analyze {
+                let sem = semaphore.clone();
+                let scanner = self.clone();
+
+                let handle = tokio::spawn(async move {
+                    let _permit = sem.acquire().await.ok();
+                    tokio::task::spawn_blocking(move || {
+                        scanner.analyze_single_file(&path, size, mod_time)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                });
+
+                join_handles.push(handle);
+            }
+
+            for handle in join_handles {
+                if let Ok(Some(track)) = handle.await {
+                    if self.db.upsert_track(&track).is_ok() {
+                        updated_count += 1;
+                    }
+                }
+            }
+        }
+
+        self.db.shrink_memory();
+        Ok(updated_count)
+    }
+
     /// Fast async parallel directory scanner.
     /// Files matching cached size & mod_time skip audio decoding.
     pub async fn scan_directory(&self, dir: &Path) -> std::io::Result<Vec<TrackRecord>> {
