@@ -1,52 +1,39 @@
 # ALT PROJECT JOURNAL: Synapse
 
-- **last_updated**: 2026-11-09T23:21:00Z
-- **scope**: Native desktop audio workstation & mixing player (Rust + GPUI + C++ DSP)
+- **last_updated**: 2026-12-29
+- **scope**: Native desktop audio player and Auto-DJ app (Rust + GPUI + C++ DSP)
 - **owner**: User & Alt
 
----
+## Current state
 
-## Current State
+Stack: Rust 2021, `gpui-kit = "=0.9.0"` (pins `gpui-pre 0.3.11`), `synapse-audio-engine` (C++17 DSP via git), SQLite (`rusqlite 0.31`, bundled), Lofty `0.21`.
 
-- **Stack**: Rust 2021, `gpui-kit = "=0.9.0"` (pinned to `gpui-pre 0.3.11`), `synapse-audio-engine` (C++ DSP via git), SQLite (rusqlite 0.31 bundled), Lofty 0.21.
-- **Build Status**:
-  - `cargo check --all-targets`: PASS (0 warnings, clean).
-  - `cargo test --bin synapse`: 24 unit tests passed (verifying ongoing run).
-- **Core Features**:
-  - Dual-deck mixing with equal-power automix crossfading.
-  - 10-band peaking biquad EQ, 5-stage DSP (limiter, stereo width, reverb, bass boost, treble).
-  - 64-band live FFT visualizer with logarithmic binning.
-  - SQLite track database, metadata extraction, cover art caching.
-  - Unbiased Fisher-Yates shuffle deck without replacement.
-  - Daily rotating logger (`~/.synapse/logs`) with 7-day retention.
-  - **Keyboard Navigation & Global Shortcuts**: Space (play/pause), Left/Right (seek ±5s), Up/Down (volume ±5%), M (mute), N/J (next), P/K (prev), S (shuffle), R (repeat), Q (queue), E (EQ), Esc (clear search / close panels).
-  - **Playlist Management**: UI sidebar creation (`+ New`), deletion (`×`), track addition (`+P`), and track removal (`−`) with immediate SQLite synchronization.
-  - **Playback Queue Resilience**: Automatic skipping and user status notification for missing or unreadable audio files without stalling the playback loop.
+Implemented features:
+- Dual-deck playback with Auto-DJ style mixes (BPM sync, beatlock PLL, Linkwitz-Riley bass swap, loudness normalization, background preload).
+- 10-band peaking biquad EQ and 5-stage DSP (limiter, stereo width, reverb, bass boost, treble).
+- 64-band logarithmic FFT spectrum visualizer with peak hold.
+- Persistent search input in Library, Wave, and Artists views (removed sidebar Search toggle button).
+- Per-row trash button in the rightmost track table column and `Shift`/`Ctrl` (`Cmd`) multi-select with toolbar delete bar and `Delete`/`Backspace` shortcut.
+- Library deletion removes rows from SQLite and records paths in `excluded_tracks` so rescans skip them without touching files on disk. Removing inside a playlist only removes the playlist entry.
+- Redesigned player card: compact title at top with artist links and BPM, large cover art filling the middle, seek/transport/volume at bottom.
+- Keyboard shortcuts: `Space` (play/pause), `Left`/`Right` (seek +-5s), `Up`/`Down` (volume +-5%), `M` (mute), `N`/`J` (next), `P`/`K` (prev), `S` (shuffle), `R` (repeat), `Q` (queue), `E` (EQ), `Delete`/`Backspace` (delete selected tracks), `Esc` (clear search or selection, close panels, go back).
+- Daily rotating logger (`~/.synapse/logs`) with 7-day retention.
+- Minimized power-saving mode drops the ticker to 10 Hz audio-only mode.
 
-## Active Decisions
+## Active decisions
 
-- **2026-11-10**: Single persistent journal rule — repository stores only `docs/ALT_JOURNAL.md` as the single source of truth; extraneous documentation and non-Rust build harnesses (`AGENT.md`, `EXPERIENCE.md`, Node build scripts) removed.
-- **2026-11-10**: UI Framework constraint — strictly use `gpui-kit` re-exports (`use gpui_kit::*;`).
-- **2026-11-10**: Global instruction updated — agent must never poll background compilation tasks, relying entirely on reactive event notifications.
+- **2026-11-10**: Keep `docs/ALT_JOURNAL.md` as the only project journal in the repo.
+- **2026-11-10**: Import GPUI only through `gpui-kit` re-exports (`use gpui_kit::*;`).
+- **2026-12-29**: Track deletion from the library never unlinks files on disk; paths go into `excluded_tracks` in SQLite so rescans do not re-add them.
 
-## Risks and Mitigations
+## Risks and mitigations
 
-- **Risk**: Event bubbling collision between global keyboard shortcuts and search text input.
-  - *Mitigation*: `handle_key_down` checks `search_input.focus_handle().is_focused(window)` before capturing keystrokes, reserving `Escape` to clear search.
-- **Risk**: Infinite skipping loop if entire library files are deleted/missing on disk.
-  - *Mitigation*: `play_next` bounds skip attempts to `(queue.len() + filtered.len())`, gracefully stopping and alerting the user if no playable files remain.
+- Global keyboard shortcuts can conflict with typing in the search field. `handle_key_down` checks `search_input.focus_handle(cx).is_focused(window)` first and only lets `Escape` clear the query and return focus.
+- Deleting tracks during playback can leave stale deck or preload state. `delete_tracks` pauses both slots if the active track was removed, clears matching deck/preload/queue/history entries, and resets live waveform state.
+- Missing files on disk could cause an infinite skip loop. `play_next` caps skip attempts at `queue.len() + filtered.len()`.
 
-## Config and Environment
+## Config and environment
 
-- Target platforms: Windows (MSVC), Linux (ALSA/Pulse/PipeWire, X11/Wayland), macOS (CoreAudio).
-- State directories: `~/.synapse/` (DB: `library.db`, Logs: `logs/synapse-YYYY-MM-DD.log`).
-- Environment overrides: `SYNAPSE_LOG` or `RUST_LOG` (trace, debug, info, warn, error).
-
-## Hygiene Debt
-
-- Clean: zero compiler warnings, zero dead npm scripts, minimal clean repository root.
-
-## Verification Log
-
-- **2026-11-10**: `cargo check --all-targets` verified clean (0 warnings, 0 errors, 1.56s).
-- **2026-11-10**: `cargo test --bin synapse` verified (24/24 passed, 0 failed, 0 warnings).
+- Targets: Windows (MSVC), Linux (ALSA/Pulse/PipeWire, X11/Wayland), macOS (CoreAudio).
+- Local state: `~/.synapse/` (`library.db`, `logs/synapse-YYYY-MM-DD.log`).
+- Log level overrides: `SYNAPSE_LOG` or `RUST_LOG` (`trace`, `debug`, `info`, `warn`, `error`).
