@@ -3,7 +3,7 @@
 use super::RootView;
 use crate::library::TrackRecord;
 use crate::ui::artists::split_artists;
-use crate::ui::state::{AppState, TrackClickScope, View};
+use crate::ui::state::{AppState, SortColumn, SortDir, TrackClickScope, View};
 use crate::ui::theme;
 
 use gpui_kit::component::input::Input;
@@ -161,6 +161,9 @@ pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
     let selected = state.selected_playlist.clone();
     let selected_count = state.selected_tracks.len();
     let is_wave = state.view == View::Wave;
+    let duplicates_only = state.duplicates_only;
+    let sort_col = state.sort_column;
+    let sort_dir = state.sort_dir;
     let dim = theme::c(theme::C_TEXT_DIM);
     let border = theme::c(theme::C_BORDER);
     let bg = theme::c(theme::C_BG);
@@ -214,6 +217,34 @@ pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
                                         !is_wave && selected.is_some(),
                                     ))
                                 })
+                                .when(!is_wave && selected.is_none(), |this| {
+                                    let app_dupes = app.clone();
+                                    let text = theme::c(theme::C_TEXT);
+                                    let surface_hi = theme::c(theme::C_SURFACE_HI);
+                                    this.child(
+                                        div()
+                                            .id("toggle-duplicates")
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_lg()
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .bg(if duplicates_only {
+                                                surface_hi
+                                            } else {
+                                                theme::c(theme::C_SURFACE)
+                                            })
+                                            .text_color(if duplicates_only { text } else { dim })
+                                            .hover(move |s| s.bg(surface_hi).text_color(text))
+                                            .on_click(move |_, _, cx| {
+                                                app_dupes.update(cx, |state, cx| {
+                                                    state.toggle_duplicates();
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .child("Дубли"),
+                                    )
+                                })
                                 .child(Input::new(&state.search_input).w(px(240.))),
                         ),
                 )
@@ -221,7 +252,7 @@ pub fn view(root: &RootView, cx: &mut Context<RootView>) -> impl IntoElement {
                     this.child(div().text_xs().text_color(dim).child(state.status.clone()))
                 }),
         )
-        .child(table_header(dim, border))
+        .child(table_header_sortable(dim, border, app.clone(), sort_col, sort_dir))
         .child(
             v_flex()
                 .flex_grow_1()
@@ -345,6 +376,58 @@ pub fn selection_bar(
                 })
                 .child("×"),
         )
+}
+
+fn sort_label(base: &'static str, col: SortColumn, active: Option<SortColumn>, dir: SortDir) -> SharedString {
+    if active == Some(col) {
+        let arrow = if dir == SortDir::Asc { "▲" } else { "▼" };
+        format!("{base} {arrow}").into()
+    } else {
+        base.into()
+    }
+}
+
+pub fn table_header_sortable(
+    dim: Hsla,
+    border: Hsla,
+    app: Entity<AppState>,
+    active_col: Option<SortColumn>,
+    dir: SortDir,
+) -> impl IntoElement {
+    let text = theme::c(theme::C_TEXT);
+    let col_btn = |id: &'static str, col: SortColumn, label: &'static str, right: bool| {
+        let app = app.clone();
+        let is_active = active_col == Some(col);
+        let el = div()
+            .id(id)
+            .cursor_pointer()
+            .text_color(if is_active { text } else { dim })
+            .hover(move |s| s.text_color(text))
+            .on_click(move |_, _, cx| {
+                app.update(cx, |state, cx| {
+                    state.toggle_sort(col);
+                    cx.notify();
+                });
+            })
+            .child(sort_label(label, col, active_col, dir));
+        if right { el.text_right() } else { el }
+    };
+
+    h_flex()
+        .h(px(32.))
+        .px_5()
+        .gap_3()
+        .text_xs()
+        .text_color(dim)
+        .border_b_1()
+        .border_color(border)
+        .child(div().w(px(32.)).child("#"))
+        .child(col_btn("sort-title", SortColumn::Title, "Название", false).flex_1().min_w_0())
+        .child(col_btn("sort-artist", SortColumn::Artist, "Артист", false).w(px(220.)))
+        .child(col_btn("sort-bpm", SortColumn::Bpm, "BPM", true).w(px(52.)))
+        .child(col_btn("sort-key", SortColumn::Key, "Тон", true).w(px(48.)))
+        .child(col_btn("sort-dur", SortColumn::Duration, "Время", true).w(px(56.)))
+        .child(div().w(px(32.)))
 }
 
 pub fn table_header(dim: Hsla, border: Hsla) -> impl IntoElement {

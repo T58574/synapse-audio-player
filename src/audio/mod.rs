@@ -73,6 +73,12 @@ impl AudioManager {
         }
     }
 
+    pub fn unload_track(&self, slot: usize) {
+        unsafe {
+            ffi::unload_track(slot as i32);
+        }
+    }
+
     pub fn seek(&self, slot: usize, position_sec: f64) {
         unsafe {
             ffi::seek_track(slot as i32, position_sec);
@@ -363,5 +369,6 @@ mod tests {
         mgr.set_dsp(0, &DspParams::default());
         mgr.set_automix_enabled(true);
         mgr.set_crossfade_duration(5.0);
+        mgr.unload_track(0);
     }
 }

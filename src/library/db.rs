@@ -210,7 +210,10 @@ impl LibraryDb {
             );
 
             CREATE INDEX IF NOT EXISTS idx_playlist_tracks_order 
-                ON playlist_tracks(playlist_id, sort_order);",
+                ON playlist_tracks(playlist_id, sort_order);
+
+            CREATE INDEX IF NOT EXISTS idx_tracks_artist_title
+                ON tracks(artist, title);",
         )?;
 
         // Idempotent migrations for pre-existing library.db files.
@@ -591,10 +594,50 @@ impl LibraryDb {
         Ok(())
     }
 
+    /// Remove orphaned DB rows whose files vanished outside Synapse.
+    /// Does not add them to `excluded_tracks`.
+    pub fn prune_missing_tracks(&self, paths: &[String]) -> rusqlite::Result<usize> {
+        if paths.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut removed = 0usize;
+        {
+            let mut del_pl = tx.prepare("DELETE FROM playlist_tracks WHERE track_path = ?1")?;
+            let mut del_track = tx.prepare("DELETE FROM tracks WHERE file_path = ?1")?;
+            for path in paths {
+                del_pl.execute(params![path])?;
+                removed += del_track.execute(params![path])?;
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
     /// Checkpoint WAL, compact freed SQLite pages on disk, and release caches.
     pub fn compact(&self) {
         let conn = self.conn.lock();
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA shrink_memory;");
+    }
+
+    /// Checkpoint WAL and run VACUUM only when freed pages exceed `min_free_ratio`.
+    pub fn compact_if_needed(&self, min_free_ratio: f64) -> bool {
+        let conn = self.conn.lock();
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let page_count: i64 = conn
+            .query_row("PRAGMA page_count;", [], |row| row.get(0))
+            .unwrap_or(0);
+        let freelist_count: i64 = conn
+            .query_row("PRAGMA freelist_count;", [], |row| row.get(0))
+            .unwrap_or(0);
+        let should_vacuum = page_count > 0
+            && (freelist_count as f64 / page_count as f64) >= min_free_ratio;
+        if should_vacuum {
+            let _ = conn.execute_batch("VACUUM;");
+        }
+        let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        should_vacuum
     }
 
     pub fn get_excluded_paths(&self) -> rusqlite::Result<std::collections::HashSet<String>> {
@@ -840,6 +883,18 @@ mod tests {
         assert!(db.get_all_tracks_meta().unwrap().is_empty());
         assert!(db.get_playlists().unwrap()[0].track_paths.is_empty());
         assert!(!db.get_excluded_paths().unwrap().contains("/music/a.mp3"));
+
+        // prune_missing_tracks removes orphaned rows without excluding them
+        db.upsert_track(&t1).unwrap();
+        let pruned = db
+            .prune_missing_tracks(&["/music/a.mp3".to_string()])
+            .expect("prune");
+        assert_eq!(pruned, 1);
+        assert!(db.get_all_tracks_meta().unwrap().is_empty());
+        assert!(!db.get_excluded_paths().unwrap().contains("/music/a.mp3"));
+
+        // compact_if_needed runs safely on empty/small db
+        let _ = db.compact_if_needed(0.1);
     }
 
     #[test]

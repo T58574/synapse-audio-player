@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -161,11 +162,13 @@ impl LibraryScanner {
         let audio_files = collect_audio_files(dir);
         let excluded = self.db.get_excluded_paths().unwrap_or_default();
         let cache_index = self.db.get_track_cache_index().unwrap_or_default();
+        let mut seen_paths: HashSet<String> = HashSet::with_capacity(audio_files.len());
         let mut to_analyze = Vec::new();
         let mut updated_count = 0usize;
 
         for file in audio_files {
             let path_str = file.to_string_lossy().to_string();
+            seen_paths.insert(path_str.clone());
             if excluded.contains(&path_str) {
                 continue;
             }
@@ -259,6 +262,24 @@ impl LibraryScanner {
                     if self.db.upsert_track(&track).is_ok() {
                         updated_count += 1;
                     }
+                }
+            }
+        }
+
+        // Prune orphaned rows inside `dir` only when at least one file was observed,
+        // so an unmounted drive or empty folder never wipes the database.
+        if !seen_paths.is_empty() {
+            let missing: Vec<String> = cache_index
+                .keys()
+                .filter(|cached_path| {
+                    std::path::Path::new(cached_path).starts_with(dir)
+                        && !seen_paths.contains(*cached_path)
+                })
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                if let Ok(pruned) = self.db.prune_missing_tracks(&missing) {
+                    updated_count += pruned;
                 }
             }
         }

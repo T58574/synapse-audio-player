@@ -1,5 +1,6 @@
 //! Small value types shared between the state entity and the views.
 
+use crate::mix::StyleId;
 use crate::state::TrackItem;
 use gpui_kit::*;
 use std::path::PathBuf;
@@ -15,6 +16,21 @@ pub enum View {
     Settings,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SortColumn {
+    Title,
+    Artist,
+    Bpm,
+    Key,
+    Duration,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SortDir {
+    Asc,
+    Desc,
+}
+
 /// Work handed back from a Tokio / blocking task to the UI thread.
 pub enum UiMsg {
     LibraryChanged,
@@ -28,6 +44,11 @@ pub enum UiMsg {
         slot: usize,
         track: TrackItem,
         ok: bool,
+    },
+    MixPlanned {
+        style_id: StyleId,
+        tracks: Vec<TrackItem>,
+        start_now: bool,
     },
 }
 

@@ -17,11 +17,14 @@ use crate::diagnostics;
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+const COVER_CACHE_CAPACITY: usize = 64;
+const SEARCH_DEBOUNCE_MS: u64 = 85;
 
 const TICK_MIX_WAVES: Duration = Duration::from_millis(16);
 const TICK_PLAYING: Duration = Duration::from_millis(33);
@@ -29,7 +32,7 @@ const TICK_MINIMIZED: Duration = Duration::from_millis(100);
 const TICK_IDLE: Duration = Duration::from_millis(250);
 pub const SPECTRUM_BANDS: usize = 64;
 
-pub use super::model::{Playback, UiMsg, View};
+pub use super::model::{Playback, SortColumn, SortDir, UiMsg, View};
 
 #[derive(Clone)]
 pub enum TrackClickScope {
@@ -62,16 +65,24 @@ pub struct AppState {
     pub artist_detail_indices: Vec<usize>,
     pub style_cards: Vec<StyleCard>,
     pub active_mix_style: Option<StyleId>,
+    mix_plan_inflight: Option<StyleId>,
     pub mix_bars: i32,
     pub show_mix_waves: bool,
     pub window_minimized: bool,
     pub window_active: bool,
     preload_inflight: Option<(usize, String)>,
-    pub deck_live: [DeckLiveStateC; 2],
-    pub deck_waveforms: [DeckWaveformWindow; 2],
+    failed_preloads: HashSet<String>,
+    cover_cache: VecDeque<(String, Option<Arc<Image>>)>,
     pub selected_playlist: Option<String>,
     pub search: String,
+    search_seq: u64,
     pub search_input: Entity<InputState>,
+    pub sort_column: Option<SortColumn>,
+    pub sort_dir: SortDir,
+    pub duplicates_only: bool,
+    pub duplicate_paths: HashSet<String>,
+    pub deck_live: [DeckLiveStateC; 2],
+    pub deck_waveforms: [DeckWaveformWindow; 2],
 
     pub view: View,
     pub selected_artist: Option<String>,
@@ -126,14 +137,31 @@ impl AppState {
         let player = PlayerState::new(audio.clone());
 
         let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Поиск по названию, артисту или тональности"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Поиск по названию, артисту, тону или BPM"));
         cx.subscribe(
             &search_input,
             |this: &mut Self, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     let text = this.search_input.read(cx).value().to_string();
-                    this.set_search(text);
-                    cx.notify();
+                    this.search_seq = this.search_seq.wrapping_add(1);
+                    if text.trim().is_empty() {
+                        this.set_search(text);
+                        cx.notify();
+                    } else {
+                        let seq = this.search_seq;
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(SEARCH_DEBOUNCE_MS))
+                                .await;
+                            let _ = this.update(cx, |state, cx| {
+                                if state.search_seq == seq {
+                                    state.set_search(text);
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                    }
                 }
             },
         )
@@ -190,16 +218,24 @@ impl AppState {
             artist_detail_indices: Vec::new(),
             style_cards,
             active_mix_style: None,
+            mix_plan_inflight: None,
             mix_bars: 8,
             show_mix_waves,
             window_minimized: false,
             window_active: window.is_window_active(),
             preload_inflight: None,
-            deck_live: [DeckLiveStateC::default(), DeckLiveStateC::default()],
-            deck_waveforms: [DeckWaveformWindow::default(), DeckWaveformWindow::default()],
+            failed_preloads: HashSet::new(),
+            cover_cache: VecDeque::new(),
             selected_playlist: None,
             search: String::new(),
+            search_seq: 0,
             search_input,
+            sort_column: None,
+            sort_dir: SortDir::Asc,
+            duplicates_only: false,
+            duplicate_paths: HashSet::new(),
+            deck_live: [DeckLiveStateC::default(), DeckLiveStateC::default()],
+            deck_waveforms: [DeckWaveformWindow::default(), DeckWaveformWindow::default()],
             view: View::Library,
             selected_artist: None,
             selected_tracks: HashSet::new(),
@@ -482,6 +518,7 @@ impl AppState {
                     changed = true;
                 }
                 UiMsg::Cover { path, image } => {
+                    self.cache_cover(&path, image.clone());
                     if self.playing_path.as_deref() == Some(path.as_str()) {
                         self.playback.cover = image;
                         changed = true;
@@ -501,11 +538,52 @@ impl AppState {
                     {
                         self.preload_inflight = None;
                     }
-                    if ok && slot != self.player.active_slot {
-                        self.player.preloaded_path[slot] = Some(track.file_path.clone());
-                        self.player.deck_tracks[slot] = Some(track);
-                        changed = true;
+                    if ok {
+                        self.failed_preloads.remove(&track.file_path);
+                        if slot != self.player.active_slot {
+                            self.player.preloaded_path[slot] = Some(track.file_path.clone());
+                            self.player.deck_tracks[slot] = Some(track);
+                            changed = true;
+                        }
+                    } else {
+                        self.failed_preloads.insert(track.file_path.clone());
+                        diagnostics::line(&format!(
+                            "preload failed, skipping future retries: {}",
+                            track.file_path
+                        ));
                     }
+                }
+                UiMsg::MixPlanned {
+                    style_id,
+                    tracks,
+                    start_now,
+                } => {
+                    if self.mix_plan_inflight == Some(style_id) {
+                        self.mix_plan_inflight = None;
+                    }
+                    if self.active_mix_style != Some(style_id) {
+                        continue;
+                    }
+                    let profile = profile_for(style_id);
+                    if tracks.is_empty() {
+                        if start_now {
+                            self.status = format!("Нет треков для стиля «{}»", profile.title);
+                            changed = true;
+                        }
+                        continue;
+                    }
+                    let count = tracks.len();
+                    for item in tracks {
+                        self.player.queue_track(item);
+                    }
+                    if start_now {
+                        self.play_next();
+                        self.status = format!(
+                            "DJ-микс «{}» · {} треков · {}",
+                            profile.title, count, profile.mix_label
+                        );
+                    }
+                    changed = true;
                 }
             }
         }
@@ -524,6 +602,10 @@ impl AppState {
         self.artists = artists::build_artist_cards(&self.tracks);
         self.artist_haystack = build_artist_haystack(&self.artists);
         self.style_cards = build_style_cards(&self.tracks);
+        self.failed_preloads.clear();
+        if self.duplicates_only {
+            self.recompute_duplicates();
+        }
         self.refresh_filter();
         self.refresh_artist_detail();
     }
@@ -701,6 +783,27 @@ impl AppState {
             return;
         }
 
+        // Release any open ma_decoder file handles on Windows before removing files from disk.
+        let target_set: HashSet<&str> = paths.iter().map(String::as_str).collect();
+        let playing_removed = self
+            .playing_path
+            .as_deref()
+            .map(|p| target_set.contains(p))
+            .unwrap_or(false);
+        for slot in 0..2 {
+            let deck_hit = self.player.deck_tracks[slot]
+                .as_ref()
+                .map(|t| target_set.contains(t.file_path.as_str()))
+                .unwrap_or(false);
+            let pre_hit = self.player.preloaded_path[slot]
+                .as_deref()
+                .map(|p| target_set.contains(p))
+                .unwrap_or(false);
+            if deck_hit || pre_hit || (playing_removed && slot == self.player.active_slot) {
+                self.audio.unload_track(slot);
+            }
+        }
+
         let mut purged_paths: Vec<String> = Vec::with_capacity(paths.len());
         let mut locked_count = 0usize;
         let mut failed_count = 0usize;
@@ -726,7 +829,7 @@ impl AppState {
         if purged_paths.is_empty() {
             if locked_count > 0 {
                 self.status =
-                    "Файл занят плеером: переключи на другой трек и повтори удаление".to_string();
+                    "Файл занят другим приложением или плеером".to_string();
             } else {
                 self.status = format!("Не удалось удалить файлы с диска ({failed_count})");
             }
@@ -739,15 +842,22 @@ impl AppState {
             diagnostics::line(&format!("purge_tracks failed: {err}"));
             return;
         }
-        self.library.compact();
+        let lib_bg = self.library.clone();
+        self.rt.spawn_blocking(move || {
+            lib_bg.compact_if_needed(0.1);
+        });
 
-        // Remove from queue, history, and selection
+        // Remove from queue, history, caches, and selection
         self.player
             .queue
             .retain(|t| !path_set.contains(t.file_path.as_str()));
         self.player
             .history
             .retain(|t| !path_set.contains(t.file_path.as_str()));
+        self.failed_preloads
+            .retain(|p| !path_set.contains(p.as_str()));
+        self.cover_cache
+            .retain(|(p, _)| !path_set.contains(p.as_str()));
         self.selected_tracks
             .retain(|p| !path_set.contains(p.as_str()));
         if self
@@ -787,15 +897,8 @@ impl AppState {
             self.preload_inflight = None;
         }
 
-        // Stop playback if the currently playing track was removed
-        let playing_removed = self
-            .playing_path
-            .as_deref()
-            .map(|p| path_set.contains(p))
-            .unwrap_or(false);
+        // Reset playback mirror if the currently playing track was removed
         if playing_removed {
-            self.audio.pause(0);
-            self.audio.pause(1);
             self.player.is_playing = false;
             self.player.current_track = None;
             self.playing_path = None;
@@ -809,6 +912,9 @@ impl AppState {
         self.artists = artists::build_artist_cards(&self.tracks);
         self.artist_haystack = build_artist_haystack(&self.artists);
         self.style_cards = build_style_cards(&self.tracks);
+        if self.duplicates_only {
+            self.recompute_duplicates();
+        }
         self.refresh_filter();
         self.refresh_artist_detail();
 
@@ -902,8 +1008,66 @@ impl AppState {
         self.refresh_filter();
     }
 
+    pub fn toggle_sort(&mut self, column: SortColumn) {
+        if self.sort_column == Some(column) {
+            self.sort_dir = match self.sort_dir {
+                SortDir::Asc => SortDir::Desc,
+                SortDir::Desc => SortDir::Asc,
+            };
+        } else {
+            self.sort_column = Some(column);
+            self.sort_dir = SortDir::Asc;
+        }
+        self.refresh_filter();
+    }
+
+    pub fn toggle_duplicates(&mut self) {
+        self.duplicates_only = !self.duplicates_only;
+        if self.duplicates_only {
+            self.recompute_duplicates();
+            self.status = if self.duplicate_paths.is_empty() {
+                "Дубликаты не найдены".to_string()
+            } else {
+                format!("Найдено потенциальных дубликатов: {}", self.duplicate_paths.len())
+            };
+        } else {
+            self.duplicate_paths.clear();
+            self.status.clear();
+        }
+        self.clear_selection();
+        self.refresh_filter();
+    }
+
+    fn recompute_duplicates(&mut self) {
+        let mut groups: HashMap<(String, String), Vec<(usize, f64)>> = HashMap::new();
+        for (idx, t) in self.tracks.iter().enumerate() {
+            let key = (t.artist.trim().to_lowercase(), t.title.trim().to_lowercase());
+            if key.1.is_empty() {
+                continue;
+            }
+            groups.entry(key).or_default().push((idx, t.duration_sec));
+        }
+
+        let mut dupes = HashSet::new();
+        for entries in groups.into_values() {
+            if entries.len() < 2 {
+                continue;
+            }
+            for i in 0..entries.len() {
+                for j in (i + 1)..entries.len() {
+                    if (entries[i].1 - entries[j].1).abs() <= 2.0 {
+                        dupes.insert(self.tracks[entries[i].0].file_path.clone());
+                        dupes.insert(self.tracks[entries[j].0].file_path.clone());
+                    }
+                }
+            }
+        }
+        self.duplicate_paths = dupes;
+    }
+
     pub fn refresh_filter(&mut self) {
         let needle = self.search.trim().to_lowercase();
+        let tokens: Vec<&str> = needle.split_whitespace().collect();
         let playlist_paths: Option<std::collections::HashSet<&str>> = self
             .selected_playlist
             .as_ref()
@@ -915,21 +1079,65 @@ impl AppState {
             .iter()
             .enumerate()
             .filter(|(index, track)| {
+                if self.duplicates_only && !self.duplicate_paths.contains(&track.file_path) {
+                    return false;
+                }
                 if let Some(paths) = &playlist_paths {
                     if !paths.contains(track.file_path.as_str()) {
                         return false;
                     }
                 }
-                if needle.is_empty() {
+                if tokens.is_empty() {
                     return true;
                 }
                 self.search_haystack
                     .get(*index)
-                    .map(|h| h.contains(&needle))
+                    .map(|h| tokens.iter().all(|tok| h.contains(tok)))
                     .unwrap_or(false)
             })
             .map(|(index, _)| index)
             .collect();
+
+        if let Some(col) = self.sort_column {
+            let desc = self.sort_dir == SortDir::Desc;
+            let tracks = &self.tracks;
+            match col {
+                SortColumn::Title => {
+                    self.filtered.sort_by_cached_key(|&i| tracks[i].title.to_lowercase());
+                }
+                SortColumn::Artist => {
+                    self.filtered.sort_by_cached_key(|&i| tracks[i].artist.to_lowercase());
+                }
+                SortColumn::Bpm => {
+                    self.filtered.sort_by(|&a, &b| {
+                        tracks[a]
+                            .bpm
+                            .partial_cmp(&tracks[b].bpm)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                }
+                SortColumn::Key => {
+                    self.filtered
+                        .sort_by_cached_key(|&i| tracks[i].key_signature.to_lowercase());
+                }
+                SortColumn::Duration => {
+                    self.filtered.sort_by(|&a, &b| {
+                        tracks[a]
+                            .duration_sec
+                            .partial_cmp(&tracks[b].duration_sec)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                }
+            }
+            if desc {
+                self.filtered.reverse();
+            }
+        } else if self.duplicates_only {
+            let tracks = &self.tracks;
+            self.filtered
+                .sort_by_cached_key(|&i| (tracks[i].artist.to_lowercase(), tracks[i].title.to_lowercase()));
+        }
+
         if self.track_item_sizes.len() != self.filtered.len() {
             self.track_item_sizes = Rc::new(vec![size(px(0.), px(38.)); self.filtered.len()]);
         }
@@ -938,7 +1146,7 @@ impl AppState {
             .artist_haystack
             .iter()
             .enumerate()
-            .filter(|(_, h)| needle.is_empty() || h.contains(&needle))
+            .filter(|(_, h)| tokens.is_empty() || tokens.iter().all(|tok| h.contains(tok)))
             .map(|(index, _)| index)
             .collect();
         if self.artist_item_sizes.len() != self.filtered_artists.len() {
@@ -998,6 +1206,8 @@ impl AppState {
 
     pub fn select_playlist(&mut self, name: Option<String>) {
         self.selected_playlist = name;
+        self.duplicates_only = false;
+        self.duplicate_paths.clear();
         self.clear_selection();
         self.refresh_filter();
     }
@@ -1138,7 +1348,29 @@ impl AppState {
         self.load_cover(track.file_path);
     }
 
-    fn load_cover(&self, path: String) {
+    fn lookup_cover_cache(&mut self, path: &str) -> Option<Option<Arc<Image>>> {
+        let pos = self.cover_cache.iter().position(|(p, _)| p == path)?;
+        let entry = self.cover_cache.remove(pos)?;
+        let image = entry.1.clone();
+        self.cover_cache.push_back(entry);
+        Some(image)
+    }
+
+    fn cache_cover(&mut self, path: &str, image: Option<Arc<Image>>) {
+        if let Some(pos) = self.cover_cache.iter().position(|(p, _)| p == path) {
+            self.cover_cache.remove(pos);
+        }
+        if self.cover_cache.len() >= COVER_CACHE_CAPACITY {
+            self.cover_cache.pop_front();
+        }
+        self.cover_cache.push_back((path.to_string(), image));
+    }
+
+    fn load_cover(&mut self, path: String) {
+        if let Some(cached) = self.lookup_cover_cache(&path) {
+            self.playback.cover = cached;
+            return;
+        }
         let pending = self.pending.clone();
         self.rt.spawn(async move {
             let worker_path = path.clone();
@@ -1272,25 +1504,41 @@ impl AppState {
     }
 
     fn refill_style_mix_queue(&mut self, style_id: StyleId) {
-        let assignments = classify_library(&self.tracks);
-        let pool: Vec<TrackRecord> = self
-            .tracks
-            .iter()
-            .filter(|t| assignments.get(&t.file_path) == Some(&style_id))
-            .cloned()
-            .collect();
-        if pool.is_empty() {
+        self.schedule_mix_plan(style_id, false);
+    }
+
+    fn schedule_mix_plan(&mut self, style_id: StyleId, start_now: bool) {
+        if self.mix_plan_inflight == Some(style_id) && !start_now {
             return;
         }
-        let profile = profile_for(style_id);
+        self.mix_plan_inflight = Some(style_id);
+        let tracks = self.tracks.clone();
+        let pending = self.pending.clone();
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0x5A17_1234);
-        let planned = plan_mix_queue(&pool, profile, seed);
-        for track in planned {
-            self.player.queue_track(Self::record_to_item(&track));
-        }
+        self.rt.spawn_blocking(move || {
+            let assignments = classify_library(&tracks);
+            let pool: Vec<TrackRecord> = tracks
+                .into_iter()
+                .filter(|t| assignments.get(&t.file_path) == Some(&style_id))
+                .collect();
+            let planned = if pool.is_empty() {
+                Vec::new()
+            } else {
+                let profile = profile_for(style_id);
+                plan_mix_queue(&pool, profile, seed)
+                    .iter()
+                    .map(Self::record_to_item)
+                    .collect()
+            };
+            pending.lock().unwrap().push(UiMsg::MixPlanned {
+                style_id,
+                tracks: planned,
+                start_now,
+            });
+        });
     }
 
     fn preload_next_in_background(&mut self) {
@@ -1302,6 +1550,9 @@ impl AppState {
         let Some(next) = self.player.queue.front().cloned() else {
             return;
         };
+        if self.failed_preloads.contains(&next.file_path) {
+            return;
+        }
         let target_slot = 1 - self.player.active_slot;
         if self.player.preloaded_path[target_slot].as_deref() == Some(next.file_path.as_str()) {
             return;
@@ -1362,12 +1613,6 @@ impl AppState {
         let profile = profile_for(style_id);
         self.active_mix_style = Some(style_id);
         self.player.queue.clear();
-        self.refill_style_mix_queue(style_id);
-
-        if self.player.queue.is_empty() {
-            self.status = format!("Нет треков для стиля «{}»", profile.title);
-            return;
-        }
 
         // Configure engine automix profile tailored to this style
         self.automix = true;
@@ -1385,16 +1630,11 @@ impl AppState {
             .library
             .set_setting("crossfade", &profile.crossfade_sec.to_string());
 
-        let count = self.player.queue.len();
-        self.play_next();
-        self.status = format!(
-            "DJ-микс «{}» · {} треков · {}",
-            profile.title, count, profile.mix_label
-        );
+        self.status = format!("Планирую DJ-микс «{}»…", profile.title);
+        self.schedule_mix_plan(style_id, true);
         diagnostics::line(&format!(
-            "start_style_mix: style={} tracks={} mode={:?} cf={}s",
+            "start_style_mix: queued async plan style={} mode={:?} cf={}s",
             style_id.as_str(),
-            count,
             profile.transition_mode,
             profile.crossfade_sec
         ));
@@ -1479,6 +1719,8 @@ impl AppState {
     pub fn open_tracks(&mut self) {
         self.selected_playlist = None;
         self.selected_artist = None;
+        self.duplicates_only = false;
+        self.duplicate_paths.clear();
         self.clear_selection();
         self.shuffle = false;
         self.view = View::Library;
@@ -1488,6 +1730,8 @@ impl AppState {
     pub fn open_wave(&mut self) {
         self.selected_playlist = None;
         self.selected_artist = None;
+        self.duplicates_only = false;
+        self.duplicate_paths.clear();
         self.clear_selection();
         self.shuffle = true;
         self.view = View::Wave;
@@ -1507,29 +1751,51 @@ impl AppState {
     }
 
     pub fn play_artist(&mut self, artist: &str, shuffle: bool) {
-        let matching: Vec<usize> = self
-            .tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| {
-                artists::split_artists(&t.artist)
-                    .iter()
-                    .any(|a| a.eq_ignore_ascii_case(artist))
-            })
-            .map(|(i, _)| i)
-            .collect();
+        let matching: Vec<usize> = if self.selected_artist.as_deref() == Some(artist)
+            && !self.artist_detail_indices.is_empty()
+        {
+            self.artist_detail_indices.clone()
+        } else {
+            self.tracks
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| {
+                    artists::split_artists(&t.artist)
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(artist))
+                })
+                .map(|(i, _)| i)
+                .collect()
+        };
         if matching.is_empty() {
             return;
         }
         self.shuffle = shuffle;
+        self.player.queue.clear();
         if shuffle {
-            self.shuffle_deck.rebuild(self.filtered.len(), None);
-            let pick = matching[super::theme::random_gradient_index(None) % matching.len()];
-            let track = self.tracks[pick].clone();
-            self.start_track(track);
+            let mut order = matching;
+            let mut seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9E37_79B9_7F4A_7C15);
+            for i in (1..order.len()).rev() {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let j = (seed as usize) % (i + 1);
+                order.swap(i, j);
+            }
+            let first = self.tracks[order[0]].clone();
+            for &idx in &order[1..] {
+                self.player.queue_track(self.track_item(idx));
+            }
+            self.start_track(first);
         } else {
-            let track = self.tracks[matching[0]].clone();
-            self.start_track(track);
+            let first = self.tracks[matching[0]].clone();
+            for &idx in &matching[1..] {
+                self.player.queue_track(self.track_item(idx));
+            }
+            self.start_track(first);
         }
     }
 
@@ -1637,11 +1903,17 @@ fn build_search_haystack(tracks: &[TrackRecord]) -> Vec<String> {
     tracks
         .iter()
         .map(|t| {
+            let bpm = if t.bpm > 0.0 {
+                (t.bpm.round() as i64).to_string()
+            } else {
+                String::new()
+            };
             format!(
-                "{}\0{}\0{}",
+                "{}\0{}\0{}\0{}",
                 t.title.to_lowercase(),
                 t.artist.to_lowercase(),
-                t.key_signature.to_lowercase()
+                t.key_signature.to_lowercase(),
+                bpm
             )
         })
         .collect()

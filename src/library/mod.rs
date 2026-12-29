@@ -51,6 +51,12 @@ impl LibraryManager {
         self.db.get_all_tracks_meta()
     }
 
+    pub fn get_track_cache_index(
+        &self,
+    ) -> rusqlite::Result<std::collections::HashMap<String, (i64, i64, f64, bool)>> {
+        self.db.get_track_cache_index()
+    }
+
     pub fn get_track(&self, path: &str) -> rusqlite::Result<Option<TrackRecord>> {
         self.db.get_track(path)
     }
@@ -71,8 +77,16 @@ impl LibraryManager {
         self.db.purge_tracks(paths)
     }
 
+    pub fn prune_missing_tracks(&self, paths: &[String]) -> rusqlite::Result<usize> {
+        self.db.prune_missing_tracks(paths)
+    }
+
     pub fn compact(&self) {
         self.db.compact();
+    }
+
+    pub fn compact_if_needed(&self, min_free_ratio: f64) -> bool {
+        self.db.compact_if_needed(min_free_ratio)
     }
 
     pub fn get_excluded_paths(&self) -> rusqlite::Result<std::collections::HashSet<String>> {

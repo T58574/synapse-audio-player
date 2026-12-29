@@ -78,9 +78,70 @@ fn next_rand(state: &mut u64) -> f64 {
     ((*state >> 11) as f64) / ((1u64 << 53) as f64)
 }
 
+/// Score a candidate track against the previous track.
+fn score_transition(
+    prev: &TrackRecord,
+    prev_camelot: Option<(i32, bool)>,
+    prev_artist: &str,
+    cand: &TrackRecord,
+    cand_camelot: Option<(i32, bool)>,
+    cand_artist: &str,
+    target_energy: f64,
+    beat_sync: bool,
+    rng: &mut u64,
+) -> f64 {
+    let harm = camelot_score_parsed(prev_camelot, cand_camelot);
+    let tempo = bpm_score(prev.bpm, cand.bpm);
+    let energy_fit = 1.0 - (cand.energy as f64 - target_energy).abs().clamp(0.0, 1.0);
+    let timbre_fit = 1.0
+        - ((prev.brightness - cand.brightness).abs() as f64 * 0.5
+            + (prev.bass_ratio - cand.bass_ratio).abs() as f64 * 0.5)
+            .clamp(0.0, 1.0);
+
+    let same_artist_penalty =
+        if !prev_artist.is_empty() && prev_artist != "unknown artist" && cand_artist == prev_artist {
+            -0.85
+        } else {
+            0.0
+        };
+
+    // Slight randomness so re-launching the same style card gives a fresh set
+    let variety = next_rand(rng) * 0.08;
+
+    let base = if beat_sync {
+        0.38 * harm + 0.36 * tempo + 0.14 * energy_fit + 0.12 * timbre_fit
+    } else {
+        0.32 * harm + 0.22 * tempo + 0.26 * energy_fit + 0.20 * timbre_fit
+    };
+    base + same_artist_penalty + variety
+}
+
+/// Bucket index for Camelot wheel keys: 0..24 for valid keys, 24 for unknown.
+fn camelot_bucket(key: Option<(i32, bool)>) -> usize {
+    match key {
+        Some((num, is_major)) => ((num - 1) as usize) + if is_major { 12 } else { 0 },
+        None => 24,
+    }
+}
+
+/// Return compatible Camelot bucket IDs (same, +/-1, relative major/minor).
+fn compatible_buckets(key: Option<(i32, bool)>) -> [usize; 5] {
+    match key {
+        Some((num, is_major)) => {
+            let n = (num - 1) as usize;
+            let base = if is_major { 12 } else { 0 };
+            let rel_base = if is_major { 0 } else { 12 };
+            let prev_n = (n + 11) % 12;
+            let next_n = (n + 1) % 12;
+            [base + n, base + prev_n, base + next_n, rel_base + n, 24]
+        }
+        None => [24, 0, 12, 6, 18],
+    }
+}
+
 /// Plan a DJ-ordered sequence of tracks from `pool` tailored to `profile`.
 /// Uses harmonic Camelot matching, BPM continuity, gentle sinusoidal energy waves,
-/// and anti-repetition of artists.
+/// and anti-repetition of artists. Uses Camelot bucketing when the pool exceeds 256 tracks.
 pub fn plan_mix_queue(pool: &[TrackRecord], profile: &StyleProfile, seed: u64) -> Vec<TrackRecord> {
     if pool.len() <= 1 {
         return pool.to_vec();
@@ -91,83 +152,153 @@ pub fn plan_mix_queue(pool: &[TrackRecord], profile: &StyleProfile, seed: u64) -
         .iter()
         .map(|t| (parse_camelot(&t.key_signature), t.artist.trim().to_lowercase()))
         .collect();
-    let mut remaining: Vec<usize> = (0..pool.len()).collect();
-    let mut ordered_indices: Vec<usize> = Vec::with_capacity(pool.len());
 
     // Pick opening track: prefer tracks inside the style's BPM sweet spot with moderate warmup energy
-    let mut start_candidates: Vec<(usize, f64)> = remaining
-        .iter()
-        .enumerate()
-        .map(|(pos, &idx)| {
-            let t = &pool[idx];
-            let in_bpm = if t.bpm >= profile.target_bpm_min && t.bpm <= profile.target_bpm_max {
-                1.0
-            } else {
-                0.4
-            };
-            let warmup = 1.0 - (t.energy as f64 - 0.55).abs();
-            let jitter = next_rand(&mut rng) * 0.35;
-            (pos, in_bpm * 0.5 + warmup * 0.3 + jitter)
-        })
-        .collect();
-
-    start_candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    let first_pos = start_candidates[0].0;
-    let first_idx = remaining.swap_remove(first_pos);
-    ordered_indices.push(first_idx);
+    let mut best_first_idx = 0usize;
+    let mut best_first_score = f64::NEG_INFINITY;
+    for (idx, t) in pool.iter().enumerate() {
+        let in_bpm = if t.bpm >= profile.target_bpm_min && t.bpm <= profile.target_bpm_max {
+            1.0
+        } else {
+            0.4
+        };
+        let warmup = 1.0 - (t.energy as f64 - 0.55).abs();
+        let jitter = next_rand(&mut rng) * 0.35;
+        let score = in_bpm * 0.5 + warmup * 0.3 + jitter;
+        if score > best_first_score {
+            best_first_score = score;
+            best_first_idx = idx;
+        }
+    }
 
     let total = pool.len();
-    while !remaining.is_empty() {
-        let prev_idx = *ordered_indices.last().unwrap();
-        let prev = &pool[prev_idx];
-        let (prev_camelot, prev_artist) = &prepared[prev_idx];
-        let step = ordered_indices.len();
-        // Gentle energy wave (period ~8 tracks) so the mix breathes naturally
-        let target_energy = 0.55 + 0.25 * (step as f64 * std::f64::consts::PI / 4.0).sin();
+    let mut ordered_indices: Vec<usize> = Vec::with_capacity(total);
+    ordered_indices.push(best_first_idx);
 
-        let mut best_pos = 0usize;
-        let mut best_score = f64::NEG_INFINITY;
+    if total <= 256 {
+        let mut remaining: Vec<usize> = (0..total).filter(|&i| i != best_first_idx).collect();
+        while !remaining.is_empty() {
+            let prev_idx = *ordered_indices.last().unwrap();
+            let prev = &pool[prev_idx];
+            let (prev_camelot, prev_artist) = &prepared[prev_idx];
+            let step = ordered_indices.len();
+            let target_energy = 0.55 + 0.25 * (step as f64 * std::f64::consts::PI / 4.0).sin();
 
-        for (pos, &idx) in remaining.iter().enumerate() {
-            let cand = &pool[idx];
-            let (cand_camelot, cand_artist) = &prepared[idx];
-            let harm = camelot_score_parsed(*prev_camelot, *cand_camelot);
-            let tempo = bpm_score(prev.bpm, cand.bpm);
-            let energy_fit = 1.0 - (cand.energy as f64 - target_energy).abs().clamp(0.0, 1.0);
-            let timbre_fit = 1.0
-                - ((prev.brightness - cand.brightness).abs() as f64 * 0.5
-                    + (prev.bass_ratio - cand.bass_ratio).abs() as f64 * 0.5)
-                    .clamp(0.0, 1.0);
-
-            let same_artist_penalty = if !prev_artist.is_empty()
-                && prev_artist != "unknown artist"
-                && cand_artist == prev_artist
-            {
-                -0.85
-            } else {
-                0.0
-            };
-
-            // Slight randomness so re-launching the same style card gives a fresh set
-            let variety = next_rand(&mut rng) * 0.08;
-
-            let score = if profile.beat_sync {
-                0.38 * harm + 0.36 * tempo + 0.14 * energy_fit + 0.12 * timbre_fit
-            } else {
-                0.32 * harm + 0.22 * tempo + 0.26 * energy_fit + 0.20 * timbre_fit
-            } + same_artist_penalty
-                + variety;
-
-            if score > best_score {
-                best_score = score;
-                best_pos = pos;
+            let mut best_pos = 0usize;
+            let mut best_score = f64::NEG_INFINITY;
+            for (pos, &idx) in remaining.iter().enumerate() {
+                let (cand_camelot, cand_artist) = &prepared[idx];
+                let score = score_transition(
+                    prev,
+                    *prev_camelot,
+                    prev_artist,
+                    &pool[idx],
+                    *cand_camelot,
+                    cand_artist,
+                    target_energy,
+                    profile.beat_sync,
+                    &mut rng,
+                );
+                if score > best_score {
+                    best_score = score;
+                    best_pos = pos;
+                }
+            }
+            ordered_indices.push(remaining.swap_remove(best_pos));
+        }
+    } else {
+        // Large pool: bucket remaining indices by Camelot key and sample up to 96 candidates/step
+        const SAMPLE_CAP: usize = 96;
+        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); 25];
+        for (idx, (camelot, _)) in prepared.iter().enumerate() {
+            if idx != best_first_idx {
+                buckets[camelot_bucket(*camelot)].push(idx);
             }
         }
 
-        let chosen_idx = remaining.swap_remove(best_pos);
-        ordered_indices.push(chosen_idx);
-        if ordered_indices.len() >= total {
-            break;
+        while ordered_indices.len() < total {
+            let prev_idx = *ordered_indices.last().unwrap();
+            let prev = &pool[prev_idx];
+            let (prev_camelot, prev_artist) = &prepared[prev_idx];
+            let step = ordered_indices.len();
+            let target_energy = 0.55 + 0.25 * (step as f64 * std::f64::consts::PI / 4.0).sin();
+
+            let mut best_bucket = usize::MAX;
+            let mut best_pos = 0usize;
+            let mut best_score = f64::NEG_INFINITY;
+            let mut evaluated = 0usize;
+
+            for b in compatible_buckets(*prev_camelot) {
+                let list = &buckets[b];
+                if list.is_empty() {
+                    continue;
+                }
+                let take = list.len().min(SAMPLE_CAP.saturating_sub(evaluated).max(16));
+                let stride = (list.len() / take).max(1);
+                let start = ((next_rand(&mut rng) * list.len() as f64) as usize) % list.len();
+                for k in 0..take {
+                    let pos = (start + k * stride) % list.len();
+                    let idx = list[pos];
+                    let (cand_camelot, cand_artist) = &prepared[idx];
+                    let score = score_transition(
+                        prev,
+                        *prev_camelot,
+                        prev_artist,
+                        &pool[idx],
+                        *cand_camelot,
+                        cand_artist,
+                        target_energy,
+                        profile.beat_sync,
+                        &mut rng,
+                    );
+                    if score > best_score {
+                        best_score = score;
+                        best_bucket = b;
+                        best_pos = pos;
+                    }
+                    evaluated += 1;
+                }
+                if evaluated >= SAMPLE_CAP {
+                    break;
+                }
+            }
+
+            if best_bucket == usize::MAX {
+                for (b, list) in buckets.iter().enumerate() {
+                    if !list.is_empty() {
+                        let start =
+                            ((next_rand(&mut rng) * list.len() as f64) as usize) % list.len();
+                        let take = list.len().min(32);
+                        for k in 0..take {
+                            let pos = (start + k) % list.len();
+                            let idx = list[pos];
+                            let (cand_camelot, cand_artist) = &prepared[idx];
+                            let score = score_transition(
+                                prev,
+                                *prev_camelot,
+                                prev_artist,
+                                &pool[idx],
+                                *cand_camelot,
+                                cand_artist,
+                                target_energy,
+                                profile.beat_sync,
+                                &mut rng,
+                            );
+                            if score > best_score {
+                                best_score = score;
+                                best_bucket = b;
+                                best_pos = pos;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if best_bucket == usize::MAX {
+                break;
+            }
+            ordered_indices.push(buckets[best_bucket].swap_remove(best_pos));
         }
     }
 
@@ -233,5 +364,27 @@ mod tests {
         for w in plan.windows(2) {
             assert_ne!(w[0].artist, w[1].artist);
         }
+    }
+
+    #[test]
+    fn test_large_pool_bucketed_planner_keeps_all_tracks() {
+        let pool: Vec<TrackRecord> = (0..400)
+            .map(|i| {
+                let key_num = (i % 12) + 1;
+                let letter = if i % 2 == 0 { 'A' } else { 'B' };
+                track(
+                    &format!("t_{i}.mp3"),
+                    &format!("Artist_{}", i % 40),
+                    120.0 + (i % 20) as f64,
+                    &format!("{key_num}{letter}"),
+                    0.4 + ((i % 6) as f32) * 0.1,
+                )
+            })
+            .collect();
+        let plan = plan_mix_queue(&pool, profile_for(StyleId::Techno), 1337);
+        assert_eq!(plan.len(), 400);
+        let unique: std::collections::HashSet<&str> =
+            plan.iter().map(|t| t.file_path.as_str()).collect();
+        assert_eq!(unique.len(), 400);
     }
 }
