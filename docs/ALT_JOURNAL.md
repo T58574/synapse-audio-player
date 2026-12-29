@@ -13,8 +13,9 @@ Implemented features:
 - 10-band peaking biquad EQ and 5-stage DSP (limiter, stereo width, reverb, bass boost, treble).
 - 64-band logarithmic FFT spectrum visualizer with peak hold.
 - Persistent search input in Library, Wave, and Artists views (removed sidebar Search toggle button).
-- Per-row trash button in the rightmost track table column and `Shift`/`Ctrl` (`Cmd`) multi-select with toolbar delete bar and `Delete`/`Backspace` shortcut.
-- Library deletion removes rows from SQLite and records paths in `excluded_tracks` so rescans skip them without touching files on disk. Removing inside a playlist only removes the playlist entry.
+- Per-row trash button in the rightmost track table column and `Shift`/`Ctrl` (`Cmd`) multi-select with toolbar delete bar, `Delete`/`Backspace` shortcut, and centered confirmation modal.
+- Confirmed library deletion removes files from disk, purges rows from `tracks` (including `waveform_blob`), `playlist_tracks`, and `excluded_tracks`, checkpoints WAL, and runs SQLite `VACUUM` + `shrink_memory`. Removing inside a playlist only edits that playlist.
+- Large-library optimizations for 4,000+ tracks: metadata-only SQLite load (`get_all_tracks_meta`, skips waveform BLOBs), single-query scan cache index (`get_track_cache_index` via `scan_directory_fast`), precomputed lowercase search haystacks for tracks and artists, cached `filtered_artists` / `artist_detail_indices` / `Rc` virtual-list item-size vectors, deferred `combined_hint` allocation in style classification, precomputed Camelot/artist keys in `plan_mix_queue`, and `sort_by_cached_key` in artist aggregation.
 - Redesigned player card: compact title at top with artist links and BPM, large cover art filling the middle, seek/transport/volume at bottom.
 - Keyboard shortcuts: `Space` (play/pause), `Left`/`Right` (seek +-5s), `Up`/`Down` (volume +-5%), `M` (mute), `N`/`J` (next), `P`/`K` (prev), `S` (shuffle), `R` (repeat), `Q` (queue), `E` (EQ), `Delete`/`Backspace` (delete selected tracks), `Esc` (clear search or selection, close panels, go back).
 - Daily rotating logger (`~/.synapse/logs`) with 7-day retention.
@@ -24,7 +25,7 @@ Implemented features:
 
 - **2026-11-10**: Keep `docs/ALT_JOURNAL.md` as the only project journal in the repo.
 - **2026-11-10**: Import GPUI only through `gpui-kit` re-exports (`use gpui_kit::*;`).
-- **2026-12-29**: Track deletion from the library never unlinks files on disk; paths go into `excluded_tracks` in SQLite so rescans do not re-add them.
+- **2026-12-29**: Require explicit confirmation click before any track removal; library deletion purges files from disk and compacts SQLite. Note: `synapse-audio-engine` currently has no `unload_track(slot)` FFI, so deleting a track actively locked by `ma_decoder` on Windows reports OS error 32 until playback switches to another track.
 
 ## Risks and mitigations
 
